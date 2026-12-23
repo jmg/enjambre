@@ -1,0 +1,92 @@
+"""A qué PC va cada tarea. Son cuentas puras, sin red ni base: se prueban solas."""
+
+PACIENCIA = 600  # s que espera una tarea grande antes de que le guarden una PC
+
+
+def capacidad(pc, medida, reservas):
+    """Lo que esta PC puede dar ahora. `reservas`: tareas de enjambre que ya tiene."""
+    tope = min(pc.max_cpus or medida["cpus"], medida["cpus"])
+    cpus = max(1, tope - pc.dejar_cpus)
+    reservadas = sum(r["cpus"] for r in reservas)
+    # Lo reservado que la tarea todavía no llegó a usar no figura en "disponible".
+    pendiente = sum(max(0, r["memoria"] - r.get("usada", 0)) for r in reservas)
+    return {
+        "cpus": cpus, "reservadas": reservadas,
+        "libres": min(cpus - reservadas, medida["cpus"] * (1 - medida["uso"])),
+        "memoria_total": max(0, medida["memoria"] - pc.dejar_memoria),
+        "memoria": medida["disponible"] - pc.dejar_memoria - pendiente,
+        "gpus": medida["gpus"], "gpus_usadas": sum(1 for r in reservas if r.get("gpu"))}
+
+
+def imposible(tarea, cap):
+    """Por qué esta PC no podría nunca con la tarea, ni estando vacía. None si puede."""
+    if tarea["memoria"] > cap["memoria_total"]:
+        return "tiene %d MB para dar y pide %d" % (cap["memoria_total"], tarea["memoria"])
+    if tarea.get("gpu"):
+        if not cap["gpus"]:
+            return "no tiene GPU"
+        if max(g["memoria"] for g in cap["gpus"]) < tarea.get("gpu_memoria", 0):
+            return "su GPU no llega a %d MB" % tarea["gpu_memoria"]
+    return None
+
+
+def cabe(tarea, cap):
+    pedido = min(tarea["cpus"], cap["cpus"])
+    if imposible(tarea, cap) or cap["reservadas"] + pedido > cap["cpus"]:
+        return False
+    if tarea["memoria"] > cap["memoria"]:
+        return False
+    if tarea.get("gpu"):
+        if cap["gpus_usadas"] >= len(cap["gpus"]):
+            return False
+        if max(g["libre"] for g in cap["gpus"]) < tarea.get("gpu_memoria", 0):
+            return False
+    return True
+
+
+def permitidas(tarea, pcs):
+    return [p for p in pcs if (not tarea.get("en") or p.nombre == tarea["en"])
+            and p.nombre not in tarea.get("excluir", ())]
+
+
+def elegir(tarea, pcs, medidas, reservas, bloqueadas=()):
+    """La PC con más CPU libre de verdad entre las que tienen lugar. None si ninguna."""
+    mejor, puntos = None, None
+    for pc in permitidas(tarea, pcs):
+        if pc.nombre not in medidas or pc.nombre in bloqueadas:
+            continue
+        propias = reservas.get(pc.nombre, [])
+        if tarea.get("una_por_pc") and any(r.get("grupo") == tarea["grupo"] for r in propias):
+            continue
+        cap = capacidad(pc, medidas[pc.nombre], propias)
+        if cabe(tarea, cap):
+            p = (cap["libres"] + pc.preferencia, cap["memoria"])
+            if puntos is None or p > puntos:
+                mejor, puntos = pc.nombre, p
+    return mejor
+
+
+def turno(uid, espera, pcs, medidas, reservas, ahora):
+    """PC para la tarea `uid`, respetando a las que están antes en la cola.
+
+    `espera` viene ordenada. Una chica puede pasar si las de adelante no entran en
+    ninguna PC, pero si una lleva PACIENCIA esperando, se le guarda la mejor.
+    """
+    reservas = {k: list(v) for k, v in reservas.items()}
+    bloqueadas = set()
+    for tarea in espera:
+        destino = elegir(tarea, pcs, medidas, reservas, bloqueadas)
+        if tarea["uid"] == uid:
+            return destino
+        if destino:
+            reservas.setdefault(destino, []).append(tarea)
+        elif ahora - tarea["creada"] > PACIENCIA:
+            candidatas = []
+            for pc in permitidas(tarea, pcs):
+                if pc.nombre in medidas and pc.nombre not in bloqueadas:
+                    cap = capacidad(pc, medidas[pc.nombre], reservas.get(pc.nombre, []))
+                    if not imposible(tarea, cap):
+                        candidatas.append((cap["libres"], pc.nombre))
+            if candidatas:
+                bloqueadas.add(max(candidatas)[1])
+    return None

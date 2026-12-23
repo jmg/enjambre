@@ -1,0 +1,161 @@
+"""Qué PCs hay y qué necesita cada proyecto."""
+import configparser
+import hashlib
+import os
+import re
+import socket
+from dataclasses import dataclass, field
+from pathlib import Path
+
+DIR_CONFIG = Path(os.environ.get("ENJAMBRE_CONFIG", "~/.config/enjambre")).expanduser()
+DIR_DATOS = Path(os.environ.get("ENJAMBRE_DATOS", "~/.local/share/enjambre")).expanduser()
+ARCHIVO = DIR_CONFIG / "config.ini"
+ARCHIVO_PROYECTO = ".enjambre.ini"
+MARCAS = ("package.json", "requirements.txt", "pyproject.toml", "composer.json", "go.mod",
+          "Cargo.toml", "Makefile", "project.godot", "docker-compose.yml", "setup.py")
+
+
+class Error(Exception):
+    """Algo que la persona puede arreglar: se muestra sin traza."""
+
+
+def megas(texto):
+    """'4G', '512M' o '2048' (MB) a MB."""
+    m = re.fullmatch(r"\s*(\d+(?:[.,]\d+)?)\s*([gGmM]?)[bB]?\s*", str(texto))
+    if not m:
+        raise Error("No entiendo la memoria «%s». Ejemplos: 4G, 512M." % texto)
+    n = float(m.group(1).replace(",", "."))
+    return int(n * 1024) if m.group(2).lower() == "g" else int(n)
+
+
+@dataclass
+class PC:
+    nombre: str
+    ssh: str = ""              # vacío: es esta misma PC
+    opciones: list = field(default_factory=list)
+    max_cpus: int = 0          # 0: todas
+    dejar_cpus: int = 0
+    dejar_memoria: int = 1024
+    preferencia: float = 0
+    antes: str = ""
+    activa: bool = True
+
+    @property
+    def local(self):
+        return not self.ssh
+
+
+def _nombre_valido(nombre):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,40}", nombre):
+        raise Error("El nombre «%s» no sirve: usá letras, números, punto y guion." % nombre)
+    return nombre
+
+
+def _ssh_valido(destino):
+    if destino and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.@:-]*", destino):
+        raise Error("El destino SSH «%s» no sirve. Ejemplos: ryzen-2, jm@192.168.0.20." % destino)
+    return destino
+
+
+def _leer():
+    c = configparser.ConfigParser(interpolation=None)
+    if ARCHIVO.exists():
+        c.read(ARCHIVO, encoding="utf-8")
+    elif not c.sections():
+        nombre = re.sub(r"[^A-Za-z0-9._-]", "-", socket.gethostname()) or "esta-pc"
+        c["pc " + nombre] = {"dejar_cpus": "2", "dejar_memoria": "2G", "preferencia": "-2"}
+    return c
+
+
+def guardar(c):
+    DIR_CONFIG.mkdir(parents=True, exist_ok=True)
+    nuevo = ARCHIVO.with_suffix(".tmp")
+    with open(nuevo, "w", encoding="utf-8") as f:
+        f.write("# PCs de enjambre. Se puede editar a mano; las opciones están en el README.\n\n")
+        c.write(f)
+    nuevo.replace(ARCHIVO)
+
+
+def pcs(todas=False):
+    lista = []
+    for seccion in _leer().sections():
+        if seccion.startswith("pc "):
+            s = _leer()[seccion]
+            try:
+                pc = PC(_nombre_valido(seccion[3:].strip()), _ssh_valido(s.get("ssh", "").strip()),
+                        s.get("opciones_ssh", "").split(), s.getint("max_cpus", 0),
+                        s.getint("dejar_cpus", 0), megas(s.get("dejar_memoria", "1G")),
+                        s.getfloat("preferencia", 0), s.get("antes", ""), s.getboolean("activa", True))
+            except ValueError as e:
+                raise Error("%s, [%s]: %s" % (ARCHIVO, seccion, e))
+            if pc.activa or todas:
+                lista.append(pc)
+    return lista
+
+
+def buscar_pc(nombre):
+    for pc in pcs(todas=True):
+        if pc.nombre == nombre:
+            return pc
+    raise Error("No conozco la PC «%s». Tengo: %s." % (nombre, ", ".join(p.nombre for p in pcs(True))))
+
+
+def agregar_pc(nombre, ssh, opciones=""):
+    c = _leer()
+    seccion = "pc " + _nombre_valido(nombre)
+    if seccion in c:
+        raise Error("Ya hay una PC «%s»." % nombre)
+    c[seccion] = {"ssh": _ssh_valido(ssh)}
+    if opciones:
+        c[seccion]["opciones_ssh"] = opciones
+    guardar(c)
+
+
+def quitar_pc(nombre):
+    c = _leer()
+    if not c.remove_section("pc " + buscar_pc(nombre).nombre):
+        raise Error("No está «%s»." % nombre)
+    guardar(c)
+
+
+@dataclass
+class Proyecto:
+    raiz: Path
+    subcarpeta: str = "."
+    opciones: dict = field(default_factory=dict)
+
+    @property
+    def clave(self):
+        """Carpeta en las otras PCs. Lleva el host para que dos PCs no se pisen."""
+        h = hashlib.sha256((socket.gethostname() + ":" + str(self.raiz)).encode()).hexdigest()[:10]
+        return re.sub(r"[^A-Za-z0-9._-]", "-", self.raiz.name).strip(".-")[:40] + "-" + h
+
+    def lista(self, nombre):
+        return [x.strip() for x in self.opciones.get(nombre, "").split(",") if x.strip()]
+
+
+def proyecto(desde=None, raiz=None):
+    aca = Path(desde or os.getcwd()).resolve()
+    if raiz:
+        base = Path(raiz).resolve()
+        if base != aca and base not in aca.parents:
+            raise Error("Estás en %s, que no está dentro de %s." % (aca, base))
+    else:
+        base = next((d for d in [aca, *aca.parents]
+                     if (d / ARCHIVO_PROYECTO).exists() or (d / ".git").exists()), None)
+        if base is None:
+            base = next((d for d in [aca, *aca.parents] if any((d / m).exists() for m in MARCAS)), aca)
+    casa = Path.home().resolve()
+    if base == casa or base in casa.parents:
+        raise Error("La carpeta a copiar sería %s entera. Entrá a la carpeta del proyecto." % base)
+    if not raiz and not (base / ARCHIVO_PROYECTO).exists() and not (base / ".git").exists():
+        hijos = [d for d in base.iterdir() if d.is_dir() and not d.is_symlink()]
+        if sum((d / ".git").exists() for d in hijos) > 3 or (
+                len(hijos) > 40 and not any((base / m).exists() for m in MARCAS)):
+            raise Error("%s parece una carpeta con muchos proyectos. Entrá a uno, o poné --raiz." % base)
+    opciones = {}
+    if (base / ARCHIVO_PROYECTO).exists():
+        c = configparser.ConfigParser(interpolation=None)
+        c.read(base / ARCHIVO_PROYECTO, encoding="utf-8")
+        opciones = dict(c["proyecto"]) if c.has_section("proyecto") else {}
+    return Proyecto(base, os.path.relpath(aca, base), opciones)

@@ -1,0 +1,497 @@
+"""El comando `enjambre`."""
+import argparse
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+from . import VERSION, base, config, copia, partir, red
+from .config import Error
+from .ejecutar import Ejecutor, desde_base
+
+AYUDA = """Reparte trabajo entre tus PCs.
+
+  enjambre estado                         cómo está cada PC
+  enjambre correr "npm run build"         lo corre en la más libre
+  enjambre tests                          reparte los tests del proyecto
+  enjambre partir "cmd {}" --valores a,b  una parte por valor
+  enjambre blender x.blend --cuadros 1-250
+  enjambre encolar "cmd"                  lo deja en la cola y vuelve
+  enjambre cola | ver N | cancelar N
+  enjambre panel                          panel en el navegador
+  enjambre pc agregar NOMBRE              suma una PC (por SSH)
+"""
+
+
+def segundos(texto):
+    m = re.fullmatch(r"(\d+)\s*([smh]?)", texto.strip())
+    if not m:
+        raise Error("No entiendo el tiempo «%s». Ejemplos: 90s, 10m, 2h." % texto)
+    return int(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600}[m.group(2)]
+
+
+def avisar(texto):
+    color = sys.stderr.isatty()
+    print(("\033[2m▸ %s\033[0m" if color else "▸ %s") % texto, file=sys.stderr, flush=True)
+
+
+def _puerto(texto):
+    m = re.fullmatch(r"(\d+)(?::(\d+))?", texto)
+    par = (int(m.group(1)), int(m.group(2) or m.group(1))) if m else (0, 0)
+    if not all(0 < x < 65536 for x in par):
+        raise Error("El puerto «%s» no sirve. Ejemplos: 3000, 8080:3000." % texto)
+    return par
+
+
+def recursos(a, proy):
+    """Opciones de la línea de comandos; lo que falta sale de .enjambre.ini."""
+    p = proy.opciones
+    gpu = a.gpu if a.gpu is not None else (p.get("gpu", "no").strip() or "no")
+    con_gpu = str(gpu).lower() not in ("no", "0", "false")
+    traer = [x.strip() for t in (a.traer or [p.get("traer", "")]) for x in t.split(",") if x.strip()]
+    for t in traer:
+        copia.ruta_valida(re.sub(r"\{\w*\}", "x", t))
+    limite = a.limite or p.get("limite")
+    if a.en:
+        config.buscar_pc(a.en)
+    try:
+        cpus = int(a.cpus or p.get("cpus", 4))
+    except ValueError:
+        raise Error("«cpus» tiene que ser un número.")
+    if cpus < 1:
+        raise Error("«cpus» tiene que ser 1 o más.")
+    opciones = {"en": a.en, "traer": traer, "limite": segundos(limite) if limite else None,
+                "preparar": not a.sin_preparar, "reintentos": 0 if a.una_vez else 2,
+                "gpu_memoria": config.megas(gpu) if con_gpu and re.match(r"\d", str(gpu)) else 0}
+    return dict(cpus=cpus, memoria=config.megas(a.memoria or p.get("memoria", "2G")), gpu=con_gpu,
+                prioridad=a.prioridad), opciones
+
+
+def comando_de(partes):
+    if partes and partes[0] == "--":
+        partes = partes[1:]
+    if not partes:
+        raise Error("Falta el comando.")
+    return partes[0] if len(partes) == 1 else shlex.join(partes)
+
+
+def al_cortar(evento):
+    """El primer Ctrl-C corta prolijo en la otra PC; el segundo sale ya."""
+    def manejar(*_):
+        if evento.is_set():
+            raise KeyboardInterrupt
+        evento.set()
+        avisar("cortando...")
+    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, manejar)
+
+
+def avisar_claves(proy):
+    faltan = copia.claves_sin_copiar(proy)
+    if faltan and any(not p.local for p in config.pcs()):
+        avisar("no copio %s (claves). Si hace falta: incluir = .env en %s"
+               % (", ".join(faltan), config.ARCHIVO_PROYECTO))
+
+
+def salida_directa(canal, datos):
+    f = sys.stdout if canal == "o" else sys.stderr
+    try:
+        f.buffer.write(datos)
+        f.flush()
+    except BrokenPipeError:
+        pass
+
+
+def c_correr(a):
+    proy = config.proyecto(raiz=a.raiz)
+    rec, op = recursos(a, proy)
+    op["sin_copiar"] = a.sin_copiar
+    op["puertos"] = [_puerto(x) for x in a.puerto or []]
+    op["vivo"] = a.vivo
+    if a.sin_copiar and (op["traer"] or a.vivo):
+        raise Error("Con --sin-copiar no hay proyecto allá: sacá --traer y --vivo.")
+    comando = comando_de(a.comando)
+    if a.que == "encolar":
+        id_ = base.crear(comando, proy, opciones=op, con_dueno=False, **rec)
+        with open(base.registro(id_), "ab") as f:
+            subprocess.Popen([sys.executable, str(Path(__file__).parents[1] / "bin/enjambre"), "_manejar", str(id_)], stdin=subprocess.DEVNULL,
+                             stdout=f, stderr=f, start_new_session=True, cwd="/")
+        print("Encolada: %d. Para verla: enjambre ver %d -f" % (id_, id_))
+        return 0
+    if not a.sin_copiar:
+        avisar_claves(proy)
+    e = Ejecutor(base.crear(comando, proy, opciones=op, **rec), proy, mostrar=salida_directa, avisar=avisar)
+    al_cortar(e.cancelar)
+    codigo = e.correr()
+    t = base.tarea(e.id)
+    avisar("%s en %s, %.1f s, hasta %d MB (tarea %d)" % (
+        "bien" if codigo == 0 else "terminó con código %d" % codigo, t["pc"] or "ninguna PC",
+        t["termino"] - (t["empezo"] or t["termino"]), t["pico"], e.id))
+    return codigo
+
+
+def c_manejar(a):
+    e = desde_base(a.id)
+    al_cortar(e.cancelar)
+    return e.correr()
+
+
+def _grupo(a, proy, partes, rec, op, **kw):
+    evento = threading.Event()
+    al_cortar(evento)
+    avisar_claves(proy)
+    return partir.correr_grupo(proy, partes, op, cancelar=evento, todo=a.todo, frenar=a.frenar,
+                               decir=partir.salida_segura, **rec, **kw)
+
+
+def _pedido(rec, op):
+    return {**rec, **op, "excluir": []}
+
+
+def c_tests(a):
+    proy = config.proyecto(raiz=a.raiz)
+    rec, op = recursos(a, proy)
+    op["una_por_pc"] = True       # los tests suelen usar puertos y bases fijas
+    extra = a.extra[1:] if a.extra[:1] == ["--"] else a.extra
+    carpeta = proy.raiz / proy.subcarpeta
+    nombre, comandos = partir.partes_de_tests(carpeta, a.partes, extra, partir.pcs_utiles(_pedido(rec, op)))
+    n = len(comandos)
+    print("Tests con %s: %s" % (nombre, "%d partes" % n if n > 1 else "una sola parte"), flush=True)
+    return _grupo(a, proy, [("%d/%d" % (i, n), c) for i, c in enumerate(comandos, 1)], rec, op,
+                  separar=time.strftime("%Y%m%d-%H%M%S"))
+
+
+def c_partir(a):
+    proy = config.proyecto(raiz=a.raiz)
+    rec, op = recursos(a, proy)
+    op["una_por_pc"] = a.una_por_pc
+    fuentes = [x for x in (a.valores, a.lista, a.archivos, a.rango, a.partes) if x]
+    if len(fuentes) != 1:
+        raise Error("Elegí una: --valores, --lista, --archivos, --rango o --partes.")
+    if a.rango:
+        bloques = partir.rango(a.rango, a.bloque or 1)
+        partes = [("%d-%d" % b, partir.rellenar(a.plantilla, desde=b[0], hasta=b[1])) for b in bloques]
+        marcas = ("{desde}", "{hasta}")
+    elif a.partes:
+        partes = [("%d/%d" % (i, a.partes), partir.rellenar(a.plantilla, parte=i, partes=a.partes))
+                  for i in range(1, a.partes + 1)]
+        marcas = ("{parte}",)
+    else:
+        if a.valores:
+            valores = [v.strip() for v in a.valores.split(",") if v.strip()]
+        elif a.lista:
+            texto = sys.stdin.read() if a.lista == "-" else Path(a.lista).read_text("utf-8")
+            valores = [v for v in texto.splitlines() if v.strip()]
+        else:
+            aca = proy.raiz / proy.subcarpeta
+            valores = sorted(str(p.relative_to(aca)) for p in aca.glob(a.archivos))
+        partes = [(v if len(v) < 31 else "…" + v[-29:], partir.rellenar(a.plantilla, valor=shlex.quote(v)))
+                  for v in valores]
+        marcas = ("{}",)
+    if not partes:
+        raise Error("No hay nada para repartir.")
+    if not any(m in a.plantilla for m in marcas):
+        raise Error("El comando tiene que decir dónde va cada parte: %s." % " o ".join(marcas))
+    return _grupo(a, proy, partes, rec, op)
+
+
+def c_blender(a):
+    blend = Path(a.archivo).resolve()
+    if not blend.is_file():
+        raise Error("No encuentro %s." % a.archivo)
+    proy = config.proyecto(blend.parent, a.raiz)
+    a.traer = a.traer or [str(Path(proy.subcarpeta, a.salida).parent)]
+    rec, op = recursos(a, proy)
+    if str(Path(a.salida).parent) == ".":
+        raise Error("La salida tiene que ir en una carpeta. Ejemplo: --salida render/cuadro_####")
+    total = sum(h - d + 1 for d, h in partir.rango(a.cuadros, 10 ** 9))
+    bloques = partir.rango(a.cuadros, a.bloque or partir.bloque_por_defecto(
+        total, partir.pcs_utiles(_pedido(rec, op))))
+    m = re.fullmatch(r"([\w./-]*?)(#*)", a.salida)
+    if not m:
+        raise Error("La salida solo puede tener letras, números, punto, guion, barra y # al final.")
+    ancho = len(m.group(2)) or 4
+    # Blender sale con 0 aunque falle un cuadro: se mira que esté cada uno.
+    molde = ('mkdir -p {dir} && m=$(mktemp) && sleep 0.05 && blender -b {blend} -o "$PWD"/{salida} -s {a} -e {b} -a{gpu}'
+             ' || exit 1; f=; for i in $(seq {a} {b}); do [ -n "$(find {dir} -name {base}"$(printf %0{ancho}d "$i").*" '
+             '-newer "$m")" ] || f="$f $i"; done; rm -f "$m"; '
+             '[ -z "$f" ] || {{ echo "Faltan los cuadros:$f" >&2; exit 1; }}')
+    partes = [("%d-%d" % (d, h), molde.format(
+        dir=Path(a.salida).parent, blend=shlex.quote(blend.name), base=Path(m.group(1)).name if not
+        m.group(1).endswith("/") else "", ancho=ancho, salida=m.group(1) + "#" * ancho, a=d, b=h,
+        gpu=" -- --cycles-device CUDA" if rec["gpu"] else "")) for d, h in bloques]
+    print("%d cuadros en %d partes" % (total, len(partes)), flush=True)
+    return _grupo(a, proy, partes, rec, op)
+
+
+def _duracion(f):
+    if not f["empezo"]:
+        return ""
+    s = (f["termino"] or time.time()) - f["empezo"]
+    return "%.1f s" % s if s < 60 else "%d min %d s" % (s // 60, s % 60)
+
+
+def tabla(filas):
+    anchos = [max(len(str(f[i])) for f in filas) for i in range(len(filas[0]))]
+    for f in filas:
+        print("  ".join(str(x).ljust(w) for x, w in zip(f, anchos)).rstrip())
+
+
+def c_cola(a):
+    filas = base.lista(a.ultimas, vivas=not a.todas)
+    if not filas:
+        print("No hay nada corriendo ni esperando." if not a.todas else "Todavía no corrió nada.")
+        return 0
+    ancho = max(20, shutil.get_terminal_size((120, 20)).columns - 62)
+    tabla([("N.º", "ESTADO", "PC", "PROYECTO", "TIEMPO", "COMANDO")] + [
+        (f["id"], f["estado"] + (" (%s)" % f["codigo"] if f["estado"] == "fallo" else ""), f["pc"] or "-",
+         Path(f["raiz"]).name[:20], _duracion(f),
+         ((f["etiqueta"] + " · " if f["etiqueta"] else "") + f["comando"].replace("\n", " "))[:ancho]) for f in filas])
+    return 0
+
+
+def c_ver(a):
+    t = base.tarea(a.id)
+    avisar("tarea %d: %s · %s · %s · %s" % (a.id, t["estado"], t["pc"] or "sin PC", _duracion(t) or "sin empezar",
+                                            t["comando"]))
+    ruta = base.registro(a.id)
+    pos = 0
+    while True:
+        viva = base.tarea(a.id)["estado"] in base.VIVAS
+        if ruta.exists():
+            with open(ruta, "rb") as f:
+                f.seek(pos)
+                datos = f.read()
+            pos += len(datos)
+            salida_directa("o", datos)
+        if not a.seguir or not viva:
+            break
+        with base.abrir(True) as con:
+            base.limpiar_muertas(con)
+        time.sleep(0.5)
+    t = base.tarea(a.id)
+    if t["nota"]:
+        avisar(t["nota"])
+    return (t["codigo"] or 0) if a.seguir else 0
+
+
+def c_cancelar(a):
+    for id_ in a.id:
+        t = base.tarea(id_)
+        ids = [f["id"] for f in base.lista(vivas=True) if f["grupo"] == t["grupo"]] if a.grupo else [id_]
+        for i in ids:
+            if base.tarea(i)["estado"] in base.VIVAS:
+                base.poner(i, cortar=1)
+                print("Cancelando la %d." % i)
+            else:
+                print("La %d ya había terminado." % i)
+    return 0
+
+
+def c_estado(a):
+    from .panel import estado
+    filas = [("PC", "TAREAS", "HILOS LIBRES", "CPU", "MEMORIA LIBRE", "GPU")]
+    for p in estado()["pcs"]:
+        if p["error"]:
+            filas.append((p["nombre"], "-", "-", "-", "-", "no contesta: " + p["error"] if p["activa"] else "en pausa"))
+        else:
+            filas.append((p["nombre"], p["tareas"], "%d de %d" % (max(0, p["dar"] - p["reservadas"]), p["cpus"]),
+                          "%d%%" % (p["uso"] * 100), "%.1f de %.1f GB" % (p["disponible"] / 1024, p["memoria"] / 1024),
+                          ", ".join("%s %d%%, %.1f GB libres" % (g["nombre"].replace("NVIDIA GeForce ", ""), g["uso"],
+                                                                 g["libre"] / 1024) for g in p["gpus"]) or "-"))
+    tabla(filas)
+    return 0
+
+
+def c_panel(a):
+    from .panel import servir
+    servir(a.puerto)
+    return 0
+
+
+def c_pc(a):
+    if a.accion == "lista":
+        tabla([("PC", "DESTINO", "")] + [(p.nombre, p.ssh or "esta PC", "" if p.activa else "en pausa")
+                                         for p in config.pcs(todas=True)])
+        return 0
+    if not a.nombre:
+        raise Error("Falta el nombre de la PC.")
+    if a.accion == "agregar":
+        config.agregar_pc(a.nombre, a.ssh or a.nombre, a.opciones_ssh or "")
+        print("Agregada. La pruebo:")
+        return probar(config.buscar_pc(a.nombre))
+    if a.accion == "quitar":
+        config.quitar_pc(a.nombre)
+        print("Quitada de la lista. En esa PC no se borró nada.")
+    elif a.accion in ("pausar", "activar"):
+        c = config._leer()
+        c["pc " + config.buscar_pc(a.nombre).nombre]["activa"] = "yes" if a.accion == "activar" else "no"
+        config.guardar(c)
+        print("%s: %s." % (a.nombre, "activa" if a.accion == "activar" else "en pausa, no recibe tareas nuevas"))
+    else:
+        return probar(config.buscar_pc(a.nombre))
+    return 0
+
+
+def probar(pc):
+    try:
+        m = red.medir(pc)
+    except red.Perdida as e:
+        print("✗ No contesta: %s" % e)
+        if not pc.local:
+            print("  Tiene que entrar sin contraseña: ssh-copy-id %s, y después ssh %s true" % (pc.ssh, pc.ssh))
+        return 1
+    print("✓ Contesta: %s, %d hilos, %.0f GB de memoria, Python %s" % (m["host"], m["cpus"], m["memoria"] / 1024, m["python"]))
+    print("%s GPU: %s" % ("✓" if m["gpus"] else "-", ", ".join(g["nombre"] for g in m["gpus"]) or "ninguna NVIDIA"))
+    salida = []
+    red.correr(pc, {"uid": "prueba%x" % time.time_ns(), "dir": "", "login": not pc.local, "antes": pc.antes,
+                    "limite": 20, "cpus": 0, "cmd": "for p in rsync node npm docker blender ffmpeg go cargo; do "
+                    "command -v $p >/dev/null && echo $p; done; true"}, lambda c, d: salida.append(d))
+    hay = b"".join(salida).decode().split()
+    falta_rsync = not pc.local and "rsync" not in hay
+    print("%s Programas: %s" % ("✗" if falta_rsync else "✓", ", ".join(hay) or "ninguno de los comunes"))
+    if falta_rsync:
+        print("  Falta rsync, sin eso no se puede copiar: sudo apt install rsync")
+    if not pc.local:
+        inicio = time.monotonic()
+        subprocess.run(red.ssh(pc) + [pc.ssh, "true"], stdin=subprocess.DEVNULL, timeout=20)
+        vacio = time.monotonic() - inicio
+        bloque = os.urandom(1 << 20) * 24
+        inicio = time.monotonic()
+        try:
+            r = subprocess.run(red.ssh(pc) + [pc.ssh, "cat >/dev/null"], input=bloque, timeout=40)
+            tardo = max(0.01, time.monotonic() - inicio - vacio)
+            if r.returncode == 0:
+                v = 24 / tardo
+                print("%s Red: %.0f MB/s%s" % ("✓" if v > 40 else "-", v,
+                                               "" if v > 40 else ". Es lento: conviene cable en las dos PCs"))
+        except subprocess.TimeoutExpired:
+            print("✗ Red: menos de 1 MB/s. Conviene cable en las dos PCs")
+    return 1 if falta_rsync else 0
+
+
+def c_limpiar(a):
+    limite, n = time.time() - a.dias * 86400, 0
+    with base.abrir(True) as con:
+        base.limpiar_muertas(con)
+        ids = [f["id"] for f in con.execute(
+            "SELECT id FROM tareas WHERE termino < ? AND estado NOT IN (%s)" % ",".join("?" * len(base.VIVAS)),
+            (limite, *base.VIVAS))]
+        con.executemany("DELETE FROM tareas WHERE id=?", [(i,) for i in ids])
+    for i in ids:
+        base.registro(i).unlink(missing_ok=True)
+        n += 1
+    print("Borradas %d tareas de más de %d días y sus registros." % (n, a.dias))
+    if a.copias:
+        proy = config.proyecto(raiz=a.raiz)
+        with base.abrir() as con:
+            if con.execute("SELECT 1 FROM copias WHERE clave=?", (proy.clave,)).fetchone():
+                raise Error("Hay tareas de este proyecto corriendo: esperá a que terminen.")
+        for pc in config.pcs():
+            if not pc.local:
+                ruta = ".enjambre/proyectos/" + proy.clave
+                r = subprocess.run(red.ssh(pc) + [pc.ssh, "rm -rf -- " + shlex.quote(ruta)], stdin=subprocess.DEVNULL)
+                print("%s: %s" % (pc.nombre, "borrada la copia de " + proy.raiz.name if r.returncode == 0 else "no se pudo"))
+    return 0
+
+
+def armar():
+    p = argparse.ArgumentParser(prog="enjambre", description=AYUDA, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--version", action="version", version="enjambre " + VERSION)
+    s = p.add_subparsers(dest="que", metavar="ORDEN", required=True)
+
+    def comunes(q):
+        q.add_argument("--en", metavar="PC", help="solo en esa PC")
+        q.add_argument("--cpus", type=int, help="hilos que reserva (4)")
+        q.add_argument("--memoria", metavar="4G", help="memoria que reserva (2G)")
+        q.add_argument("--gpu", nargs="?", const="si", metavar="4G", help="necesita GPU, y cuánta memoria de video")
+        q.add_argument("--traer", action="append", metavar="RUTA", help="trae esa ruta al terminar")
+        q.add_argument("--limite", metavar="10m", help="la corta si se pasa")
+        q.add_argument("--prioridad", type=int, default=0, help="más alto, antes (0)")
+        q.add_argument("--una-vez", action="store_true", help="no repetirla en otra PC si se cae la primera")
+        q.add_argument("--sin-preparar", action="store_true", help="no instalar dependencias")
+        q.add_argument("--raiz", help="carpeta que se copia (la del proyecto)")
+
+    def grupales(q):
+        q.add_argument("--todo", action="store_true", help="muestra la salida de todas las partes")
+        q.add_argument("--frenar", action="store_true", help="si una falla, corta las demás")
+
+    for orden, ayuda in (("correr", "corre un comando en la PC más libre"), ("encolar", "igual, pero sin esperar")):
+        q = s.add_parser(orden, help=ayuda)
+        comunes(q)
+        q.add_argument("--sin-copiar", action="store_true", help="no lleva el proyecto")
+        q.add_argument("--puerto", action="append", metavar="3000", help="abre acá un puerto de allá")
+        q.add_argument("--vivo", action="store_true", help="copia los cambios mientras corre")
+        q.add_argument("comando", nargs=argparse.REMAINDER)
+        q.set_defaults(f=c_correr)
+    q = s.add_parser("tests", help="reparte los tests del proyecto")
+    comunes(q), grupales(q)
+    q.add_argument("--partes", type=int, help="en cuántas partes")
+    q.add_argument("extra", nargs=argparse.REMAINDER, help="-- y más opciones para los tests")
+    q.set_defaults(f=c_tests)
+    q = s.add_parser("partir", help="un comando repetido por valor, archivo, rango o parte")
+    comunes(q), grupales(q)
+    q.add_argument("plantilla", help="comando con {}, {parte}/{partes} o {desde}/{hasta}")
+    q.add_argument("--valores", metavar="a,b,c")
+    q.add_argument("--lista", metavar="ARCHIVO", help="un valor por línea (- para la entrada)")
+    q.add_argument("--archivos", metavar="GLOB")
+    q.add_argument("--rango", metavar="1-100")
+    q.add_argument("--bloque", type=int, help="cuántos por parte, con --rango")
+    q.add_argument("--partes", type=int)
+    q.add_argument("--una-por-pc", action="store_true")
+    q.set_defaults(f=c_partir)
+    q = s.add_parser("blender", help="reparte un render por cuadros")
+    comunes(q), grupales(q)
+    q.add_argument("archivo")
+    q.add_argument("--cuadros", required=True, metavar="1-250")
+    q.add_argument("--bloque", type=int, help="cuadros por parte")
+    q.add_argument("--salida", default="render/cuadro_####")
+    q.set_defaults(f=c_blender)
+    q = s.add_parser("cola", help="lo que corre y lo que espera")
+    q.add_argument("-t", "--todas", action="store_true", help="también las terminadas")
+    q.add_argument("-n", "--ultimas", type=int, default=30)
+    q.set_defaults(f=c_cola)
+    q = s.add_parser("ver", help="la salida de una tarea")
+    q.add_argument("id", type=int)
+    q.add_argument("-f", "--seguir", action="store_true", help="hasta que termine; sale con su código")
+    q.set_defaults(f=c_ver)
+    q = s.add_parser("cancelar", help="corta tareas")
+    q.add_argument("id", type=int, nargs="+")
+    q.add_argument("--grupo", action="store_true", help="todas las partes del mismo trabajo")
+    q.set_defaults(f=c_cancelar)
+    s.add_parser("estado", help="cómo está cada PC").set_defaults(f=c_estado)
+    q = s.add_parser("panel", help="panel en el navegador")
+    q.add_argument("--puerto", type=int, default=8377)
+    q.set_defaults(f=c_panel)
+    q = s.add_parser("pc", help="las PCs")
+    q.add_argument("accion", choices=["lista", "agregar", "probar", "pausar", "activar", "quitar"])
+    q.add_argument("nombre", nargs="?")
+    q.add_argument("--ssh", help="destino SSH, si no es igual al nombre")
+    q.add_argument("--opciones-ssh")
+    q.set_defaults(f=c_pc)
+    q = s.add_parser("limpiar", help="borra tareas viejas y, con --copias, este proyecto de las otras PCs")
+    q.add_argument("--dias", type=int, default=30)
+    q.add_argument("--copias", action="store_true")
+    q.add_argument("--raiz")
+    q.set_defaults(f=c_limpiar)
+    q = s.add_parser("_manejar")
+    q.add_argument("id", type=int)
+    q.set_defaults(f=c_manejar)
+    return p
+
+
+def main(argv=None):
+    a = armar().parse_args(argv)
+    try:
+        return a.f(a)
+    except Error as e:
+        print("enjambre: %s" % e, file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
