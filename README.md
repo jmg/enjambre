@@ -39,8 +39,11 @@ Opciones de las tareas: `--en PC`, `--cpus 4`, `--memoria 4G`, `--gpu [4G]`, `--
   En la PC propia corre en la carpeta de siempre.
 - **No se copian** `node_modules`, los venv, `.git` ni los `.env` (sí `.env.example` y `.env.test`).
 - **Las dependencias se instalan solas** la primera vez y cuando cambia el lock o el `requirements.txt`.
-- **Si una PC se apaga o se cuelga, la tarea vuelve a empezar en otra** (hasta 2 veces). Lo que no se puede
-  repetir va con `--una-vez`. La PC que quedó sin conexión corta su tarea a los 45 s.
+- **Funciona por Wi-Fi.** La tarea no depende de la conexión: si la señal se corta, sigue corriendo allá, y al volver
+  la salida continúa donde iba. Las copias también siguen desde donde quedaron, y después de la primera viajan solo
+  los cambios. Las dependencias las baja cada PC de internet, no pasan por la red de casa.
+- **Si una PC no vuelve en 90 s, la tarea empieza de nuevo en otra** (hasta 2 veces). Antes de eso, la que quedó sin
+  conexión corta lo suyo, así no corre en las dos. Lo que no se puede repetir va con `--una-vez`.
 - **`--cpus` y `--memoria` son lo que se reserva** para no saturar la PC, no un tope que se imponga.
 - **`tests` corre una parte por PC a la vez**, porque los tests suelen usar puertos y bases fijas.
 - **No usarlo para deploys** ni para nada que toque producción: una tarea puede repetirse.
@@ -61,7 +64,8 @@ Por proyecto, `.enjambre.ini`:
 `preparar = no` no instala nada. `incluir` copia lo que se saltea. Los comentarios van en su propia línea, con `#`.
 
 Por PC, `~/.config/enjambre/config.ini`: `dejar_cpus`, `dejar_memoria` (lo que queda libre para quien la usa),
-`max_cpus`, `preferencia` (más alto, más tareas) y `antes` (algo que correr antes, como cargar nvm).
+`max_cpus`, `preferencia` (más alto, más tareas), `tolerancia` (segundos que se espera a que vuelva la conexión, 90)
+y `antes` (algo que correr antes, como cargar nvm).
 
 La cola y los registros están en `~/.local/share/enjambre`. `enjambre limpiar --dias 30` borra lo viejo, y con
 `--copias` también la copia de este proyecto en las otras PCs.
@@ -69,4 +73,4 @@ La cola y los registros están en `~/.local/share/enjambre`. `enjambre limpiar -
 ## Probar
 
     python3 -m unittest tests/test_reparto.py    # rápidas
-    python3 tests/simular.py                     # 4 PCs simuladas con Docker, 1 minuto
+    python3 tests/simular.py                     # 4 PCs y un Wi-Fi con cortes, simulados con Docker: 1 minuto

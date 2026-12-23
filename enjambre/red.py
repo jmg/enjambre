@@ -1,6 +1,5 @@
 """Hablar con las PCs: medirlas y correr cosas en ellas."""
 import json
-import os
 import shlex
 import struct
 import subprocess
@@ -10,14 +9,18 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import base, config
+from . import base
+from .agente import MAGIA
 
 CODIGO = Path(__file__).with_name("agente.py").read_bytes()
 ARRANQUE = ("import sys;n=int(sys.stdin.buffer.readline());"
             "exec(compile(sys.stdin.buffer.read(n),'agente','exec'),{'__name__':'agente'})")
-SILENCIO = float(os.environ.get("ENJAMBRE_SILENCIO", 20))   # s sin noticias: la PC se cayó
-CASTIGO = 60     # s sin usar una PC que se cayó: más que lo que tarda ella en cortar lo suyo
+SILENCIO = 12    # s sin noticias: se tira esa conexión y se abre otra
 FRESCA = 4       # s que vale una medida
+
+
+# Con esto no sirve insistir: no es la señal.
+SIN_VUELTA = ("Permission denied", "Host key verification failed", "Too many authentication failures")
 
 
 class Perdida(Exception):
@@ -26,7 +29,7 @@ class Perdida(Exception):
 
 def ssh(pc):
     return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "-o", "ServerAliveInterval=5",
-            "-o", "ServerAliveCountMax=3", *pc.opciones]
+            "-o", "ServerAliveCountMax=3", "-o", "ConnectionAttempts=1", *pc.opciones]
 
 
 def _agente(pc, modo):
@@ -89,89 +92,164 @@ def marcar_caida(pc, motivo):
     ahora = time.time()
     with base.abrir(True) as con:
         con.execute("REPLACE INTO medidas (pc,hora,datos,error,caida_hasta) VALUES (?,?,NULL,?,?)",
-                    (pc.nombre, ahora, motivo, ahora + CASTIGO))
+                    (pc.nombre, ahora, motivo, ahora + pc.tolerancia + 10))
 
 
-def correr(pc, tarea, salida, medida=None, cortar=None):
+def insistir(pc, intento, cortar=None, avisar=None, desde=None):
+    """Repite `intento` mientras devuelva un texto (se cortó la conexión), hasta la tolerancia.
+
+    `desde()` dice cuándo se supo algo de la PC por última vez.
+    """
+    avisar = avisar or (lambda texto: None)
+    inicio, avisado = time.monotonic(), False
+    while True:
+        error = intento()
+        if error is None:
+            if avisado:
+                avisar("volvió la conexión con %s, sigue donde estaba" % pc.nombre)
+            return True
+        if any(x in error for x in SIN_VUELTA):
+            raise Perdida(error)
+        if cortar and cortar():
+            return False
+        if time.monotonic() - (desde() if desde else inicio) > pc.tolerancia:
+            raise Perdida(error)
+        if not avisado:
+            avisar("se cortó la conexión con %s, insisto hasta %d s" % (pc.nombre, pc.tolerancia))
+            avisado = True
+        time.sleep(1)
+
+
+def correr(pc, tarea, salida, medida=None, cortar=None, avisar=None):
     """Corre `tarea` en la PC. salida(canal, bytes) recibe stdout ('o') y stderr ('e').
 
-    Devuelve el fin: {codigo, motivo, pico, segundos}. Levanta Perdida si se cae.
+    Si se corta la conexión, vuelve a entrar y sigue desde el mismo byte. Devuelve el
+    fin: {codigo, motivo, pico, segundos}. Levanta Perdida si la PC no vuelve a tiempo.
     """
+    e = {"desde": 0, "vista": time.monotonic(), "entro": False, "fin": None, "roto": None}
+    tarea = {**tarea, "local": pc.local, "corte": pc.corte}
+    avisar = avisar or (lambda texto: None)
+    avisado = [False]
+
+    def volvio():
+        if avisado[0]:
+            avisado[0] = False
+            avisar("volvió la conexión con %s, sigue donde estaba" % pc.nombre)
+
+    while True:
+        codigo, error = _sesion(pc, tarea, e, salida, medida, cortar, volvio)
+        if e["roto"]:
+            raise e["roto"]
+        if e["fin"]:
+            return e["fin"]
+        if codigo == 3:
+            raise Perdida("la PC se reinició o perdió la tarea")
+        if pc.local or (not e["entro"] and codigo not in (255, None)) or any(x in error for x in SIN_VUELTA):
+            raise Perdida(error)
+        if cortar and cortar():
+            avisar("sin conexión con %s: la tarea se corta sola allá en %d s" % (pc.nombre, pc.corte))
+            return {"codigo": 130, "motivo": "cancelada", "pico": 0, "segundos": 0}
+        if time.monotonic() - e["vista"] > pc.tolerancia:
+            raise Perdida(error)
+        if not avisado[0]:
+            avisado[0] = True
+            avisar("se cortó la conexión con %s, insisto hasta %d s" % (pc.nombre, pc.tolerancia))
+        time.sleep(1)
+
+
+def _sesion(pc, tarea, e, salida, medida, cortar, volvio):
+    """Una conexión. Devuelve (código de ssh o None si la tiramos nosotros, error)."""
     p = subprocess.Popen(_agente(pc, "correr"), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, start_new_session=True)   # Ctrl-C lo manejamos nosotros
-    estado = {"vista": time.monotonic(), "fin": None, "roto": None, "errores": b""}
+    errores = [b""]
+    vista, mostrando = [time.monotonic()], [False]
 
     def leer_errores():
         for linea in p.stderr:
-            estado["errores"] = (estado["errores"] + linea)[-2000:]
+            errores[0] = (errores[0] + linea)[-2000:]
 
     def exacto(n):
         datos = p.stdout.read(n)
         if len(datos) < n:
             raise EOFError
+        vista[0] = e["vista"] = time.monotonic()
         return datos
 
     def leer():
-        from .agente import MAGIA
         try:
             visto = b""
             while not visto.endswith(MAGIA):        # se saltea lo que imprima un .bashrc
                 visto = (visto + exacto(1))[-len(MAGIA):]
+            e["entro"] = True
+            volvio()
             while True:
                 tipo, largo = struct.unpack(">cI", exacto(5))
-                datos = exacto(largo)
-                estado["vista"] = time.monotonic()
+                datos = b""
+                while len(datos) < largo:           # de a poco: con señal lenta también es avance
+                    datos += exacto(min(8192, largo - len(datos)))
+                e["desde"] += 5 + largo
                 if tipo in b"oe":
+                    mostrando[0] = True         # si acá frenan la salida (less), no es un corte
                     salida(tipo.decode(), datos)
+                    mostrando[0] = False
                 elif tipo == b"m" and medida:
                     medida(json.loads(datos))
                 elif tipo == b"f":
-                    estado["fin"] = json.loads(datos)
+                    e["fin"] = json.loads(datos)
                     return
         except EOFError:
             pass
-        except Exception as e:
-            estado["roto"] = e
+        except Exception as error:
+            e["roto"] = error
+
+    def mandar(texto):
+        try:
+            p.stdin.write(texto)
+            p.stdin.flush()
+        except (OSError, ValueError):
+            pass
 
     hilos = [threading.Thread(target=f, daemon=True) for f in (leer, leer_errores)]
     for h in hilos:
         h.start()
-    pedido = False
+    tirada = False
     try:
-        try:
-            p.stdin.write(_sobre() + json.dumps(tarea).encode() + b"\n")
-            p.stdin.flush()
-        except OSError:
-            pass
-        proximo = 0
+        mandar(_sobre() + json.dumps({**tarea, "desde": e["desde"], "nueva": not e["entro"]}).encode() + b"\n")
+        proximo, pedido = 0, False
         while hilos[0].is_alive():
             ahora = time.monotonic()
-            if ahora - estado["vista"] > SILENCIO:
-                raise Perdida("dejó de contestar")
+            if mostrando[0]:
+                vista[0] = e["vista"] = ahora
+            if ahora - vista[0] > SILENCIO and not pc.local:
+                tirada = True
+                break
             if cortar and not pedido and cortar():
                 pedido, proximo = True, 0
             if ahora >= proximo:
                 proximo = ahora + 3
-                try:
-                    p.stdin.write(b"cortar\n" if pedido else b"\n")
-                    p.stdin.flush()
-                except OSError:
-                    pass
+                mandar(b"cortar\n" if pedido else b"\n")
             hilos[0].join(0.1)
-        if estado["roto"]:
-            raise estado["roto"]
-        if estado["fin"] is None:
+        if e["fin"]:
+            mandar(b"listo\n")
+        elif not tirada:
             hilos[1].join(1)
-            texto = estado["errores"].decode("utf-8", "replace").strip().splitlines()
-            raise Perdida(texto[-1][:200] if texto else "se cortó la conexión")
-        return estado["fin"]
+    except BaseException:
+        mandar(b"cortar\n")            # nos vamos de golpe: que no quede corriendo
+        time.sleep(0.3)
+        raise
     finally:
+        if tirada:
+            p.kill()
         try:
             p.stdin.close()
         except OSError:
             pass
         try:
-            p.wait(1 if estado["fin"] else 8 if pc.local else 0.5)
+            p.wait(3)
         except subprocess.TimeoutExpired:
             p.kill()
             p.wait()
+        hilos[0].join()     # que no se mezcle con lo que lea la conexión siguiente
+    texto = errores[0].decode("utf-8", "replace").strip().splitlines()
+    return (None if tirada else p.returncode), (
+        "dejó de contestar" if tirada else texto[-1][:200] if texto else "se cortó la conexión")

@@ -4,14 +4,21 @@ Tiene que andar solo con la biblioteca estándar y Python 3.8 o más nuevo.
 
   medir   imprime en JSON la CPU, memoria, GPU y tareas de esta PC.
   correr  lee de stdin una línea JSON con la tarea y después un latido cada
-          pocos segundos. Si los latidos paran, corta la tarea: así nunca queda
-          algo corriendo de una PC que se apagó o perdió la red.
+          pocos segundos.
+
+La tarea no depende de la conexión, para aguantar cortes de Wi-Fi: la maneja un
+proceso suelto que guarda la salida en ~/.enjambre/tareas/<uid>/salida, y "correr"
+solo la va mostrando. Si se corta, se vuelve a entrar y sigue desde el mismo byte.
+Si nadie da señales por un rato ("corte"), la tarea se termina sola: así nunca
+queda algo corriendo de una PC que se apagó.
 
 Salida de "correr": MAGIA y después tramas de 1 byte de tipo + 4 de largo + datos.
   o = stdout, e = stderr, m = medida (JSON), f = fin (JSON)
+Sale con 3 si la tarea ya no está (la PC se reinició).
 """
 import json
 import os
+import shutil
 import signal
 import struct
 import subprocess
@@ -22,6 +29,7 @@ import time
 MAGIA = b"\x00ENJAMBRE1\x00"
 BASE = os.path.expanduser("~/.enjambre")
 ACTIVOS = os.path.join(BASE, "activos")
+TAREAS = os.path.join(BASE, "tareas")
 
 
 def leer(ruta):
@@ -138,41 +146,146 @@ def medir():
 # ---------------------------------------------------------------- correr
 
 class Salida:
-    def __init__(self):
+    """Tramas a un archivo. Una sola escritura por trama."""
+
+    def __init__(self, ruta):
         self.candado = threading.Lock()
-        self.rota = False
+        self.archivo = open(ruta, "ab", buffering=0)
 
     def trama(self, tipo, datos):
         with self.candado:
-            if self.rota:
-                return
-            try:
-                sys.stdout.buffer.write(tipo + struct.pack(">I", len(datos)) + datos)
-                sys.stdout.buffer.flush()
-            except (OSError, ValueError):
-                self.rota = True
+            self.archivo.write(tipo + struct.pack(">I", len(datos)) + datos)
 
     def json(self, tipo, datos):
         self.trama(tipo, json.dumps(datos).encode())
 
 
-def correr():
-    entrada = sys.stdin.buffer
-    tarea = json.loads(entrada.readline())
-    sys.stdout.buffer.write(MAGIA)
-    sys.stdout.buffer.flush()
-    salida = Salida()
-    estado = {"latido": time.monotonic(), "motivo": None}
+def escribir(ruta, texto):
+    # Con el PID: tras un corte puede haber dos conexiones de la misma tarea a la vez.
+    propio = "%s.%d-%d" % (ruta, os.getpid(), threading.get_ident())
+    with open(propio, "w") as f:
+        f.write(texto)
+    os.rename(propio, ruta)
 
-    def latidos():
+
+def contacto(carpeta):
+    # Reloj monótono: no lo mueven los cambios de hora ni cuenta la suspensión.
+    escribir(os.path.join(carpeta, "contacto"), repr(time.monotonic()))
+
+
+def correr():
+    """La parte conectada: lanza la tarea si es nueva y muestra lo que va dejando."""
+    entrada, tubo = sys.stdin.buffer, sys.stdout.buffer
+    tarea = json.loads(entrada.readline())
+    carpeta = os.path.join(TAREAS, tarea["uid"])
+    os.makedirs(TAREAS, mode=0o700, exist_ok=True)
+    if tarea.get("nueva"):
+        barrer()
+        try:
+            os.mkdir(carpeta, 0o700)
+        except FileExistsError:
+            pass                    # se cortó justo después de lanzarla: ya está
+        else:
+            contacto(carpeta)
+            open(os.path.join(carpeta, "salida"), "ab").close()
+            soltar(tarea, carpeta)
+    estado = {"termina": False}
+
+    def pedidos():
         while True:
             linea = entrada.readline()
             if not linea:
-                estado["motivo"] = estado["motivo"] or "desconectado"
+                if tarea.get("local"):      # sin red en el medio, esto es que se fue
+                    open(os.path.join(carpeta, "cortar"), "w").close()
+                estado["termina"] = True
                 return
-            if linea.strip() == b"cortar":
-                estado["motivo"] = estado["motivo"] or "cancelada"
-            estado["latido"] = time.monotonic()
+            try:
+                contacto(carpeta)
+                if linea.strip() == b"cortar":
+                    open(os.path.join(carpeta, "cortar"), "w").close()
+            except OSError:
+                pass
+            if linea.strip() == b"listo":
+                shutil.rmtree(carpeta, ignore_errors=True)
+                estado["termina"] = True
+                return
+
+    try:
+        archivo = open(os.path.join(carpeta, "salida"), "rb")
+        contacto(carpeta)
+    except OSError:
+        return 3
+    archivo.seek(tarea.get("desde", 0))
+    threading.Thread(target=pedidos, daemon=True).start()
+    limite = time.monotonic() + 3
+    try:
+        tubo.write(MAGIA)
+        tubo.flush()
+        while not estado["termina"]:
+            datos = archivo.read(65536)
+            if datos:
+                tubo.write(datos)
+                tubo.flush()
+                continue
+            try:
+                with open(os.path.join(carpeta, "quien")) as f:
+                    pid, inicio = f.read().split()
+                vivo = inicio_de(int(pid)) == inicio
+            except OSError:
+                vivo = time.monotonic() < limite        # todavía está arrancando
+            if not vivo and not os.path.exists(os.path.join(carpeta, "fin")):
+                if archivo.read(1) == b"":
+                    return 3
+                archivo.seek(-1, 1)
+            time.sleep(0.05)
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+def barrer():
+    """Restos de tareas terminadas que nadie vino a buscar en un día."""
+    for nombre in os.listdir(TAREAS):
+        ruta = os.path.join(TAREAS, nombre)
+        try:
+            if time.time() - os.path.getmtime(ruta) > 86400:    # cambia con cada contacto
+                shutil.rmtree(ruta, ignore_errors=True)
+        except OSError:
+            pass
+
+
+def soltar(tarea, carpeta):
+    """Lanza el proceso que maneja la tarea, sin lazos con esta conexión."""
+    pid = os.fork()
+    if pid:
+        os.waitpid(pid, 0)
+        return
+    try:
+        os.setsid()
+        if os.fork():
+            os._exit(0)
+        nada = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            os.dup2(nada, fd)
+        escribir(os.path.join(carpeta, "quien"), "%d %s" % (os.getpid(), inicio_de(os.getpid())))
+        try:
+            manejar(tarea, carpeta)
+        finally:
+            open(os.path.join(carpeta, "fin"), "w").close()
+    finally:
+        os._exit(0)
+
+
+def manejar(tarea, donde):
+    salida = Salida(os.path.join(donde, "salida"))
+    estado = {"motivo": None}
+
+    def sin_contacto():
+        try:
+            with open(os.path.join(donde, "contacto")) as f:
+                return time.monotonic() - float(f.read())
+        except (OSError, ValueError):
+            return 0
 
     carpeta = os.path.join(os.path.expanduser("~"), tarea["dir"])
     entorno = dict(os.environ)
@@ -215,11 +328,11 @@ def correr():
 
     lectores = [threading.Thread(target=pasar, args=a, daemon=True)
                 for a in ((p.stdout, b"o"), (p.stderr, b"e"))]
-    for hilo in lectores + [threading.Thread(target=latidos, daemon=True)]:
+    for hilo in lectores:
         hilo.start()
 
     pagina = os.sysconf("SC_PAGE_SIZE")
-    conocidos, pico, proxima = set(), 0, 0
+    conocidos, pico, proxima, revisado = set(), 0, 0, 0
 
     def matar():
         for senal, espera in ((signal.SIGTERM, 5), (signal.SIGKILL, 2)):
@@ -235,16 +348,18 @@ def correr():
                     return
                 time.sleep(0.1)
 
-    limite, maximo = tarea.get("limite") or 0, tarea.get("sin_latido", 45)
+    limite, maximo = tarea.get("limite") or 0, tarea.get("corte", 75)
     try:
         while p.poll() is None:
             ahora = time.monotonic()
-            if ahora - estado["latido"] > maximo:
-                estado["motivo"] = estado["motivo"] or "sin latidos"
-            if limite and ahora - inicio > limite:
-                estado["motivo"] = estado["motivo"] or "tiempo"
-            if salida.rota:
-                estado["motivo"] = estado["motivo"] or "desconectado"
+            if os.path.exists(os.path.join(donde, "cortar")):
+                estado["motivo"] = "cancelada"
+            elif limite and ahora - inicio > limite:
+                estado["motivo"] = "tiempo"
+            elif ahora - revisado > 1:
+                revisado = ahora
+                if sin_contacto() > maximo:
+                    estado["motivo"] = "sin contacto"
             if estado["motivo"]:
                 break
             if ahora >= proxima:
@@ -278,6 +393,4 @@ if __name__ in ("__main__", "agente"):
     elif sys.argv[-1] == "correr":
         for s in (signal.SIGHUP, signal.SIGPIPE):
             signal.signal(s, signal.SIG_IGN)
-        correr()
-        sys.stdout.flush()
-        os._exit(0)
+        os._exit(correr())

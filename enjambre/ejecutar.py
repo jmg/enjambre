@@ -119,7 +119,7 @@ class Ejecutor:
                 return
             self.avisar("copiando a %s" % pc.nombre)
             inicio = time.monotonic()
-            bytes_ = copia.llevar(pc, self.proy, c["n"])
+            bytes_ = copia.llevar(pc, self.proy, c["n"], self.cortar, self.avisar)
             self.avisar("copiado: %.1f MB nuevos en %.1f s" % (bytes_ / 1e6, time.monotonic() - inicio))
             comando, huella = copia.preparacion(self.proy)
             if comando and t["opciones"].get("preparar", True):
@@ -135,7 +135,7 @@ class Ejecutor:
                     del cola[:-40]
                     if b"Instalando dependencias" in datos:
                         self._avisar("instalando dependencias en %s (solo la primera vez)" % pc.nombre)
-                fin = red.correr(pc, spec, guardar, self._medida, self.cortar)
+                fin = red.correr(pc, spec, guardar, self._medida, self.cortar, self.avisar)
                 if fin["motivo"] == "cancelada":
                     raise Cancelada
                 if fin["codigo"]:
@@ -159,21 +159,22 @@ class Ejecutor:
         spec["path"] = copia.caminos(self.proy, dir_) if dir_ else []
         base.poner(self.id, estado="corriendo")
         self.avisar("corriendo en %s" % pc.nombre)
-        auxiliares, parar = [], threading.Event()
+        parar, tunel = threading.Event(), None
         try:
             if not pc.local and o.get("puertos"):
-                auxiliares.append(self._tunel(pc, o["puertos"]))
+                tunel = threading.Thread(target=self._cuidar_tunel, daemon=True,
+                                         args=(pc, o["puertos"], self._tunel(pc, o["puertos"]), parar))
+                tunel.start()
             if c and o.get("vivo"):
                 threading.Thread(target=self._vivo, args=(pc, c["n"], parar), daemon=True).start()
-            fin = red.correr(pc, spec, self._salida, self._medida, self.cortar)
+            fin = red.correr(pc, spec, self._salida, self._medida, self.cortar, self.avisar)
         finally:
             parar.set()
-            for p in auxiliares:
-                p.terminate()
-                p.wait()
+            if tunel:
+                tunel.join(5)
         if fin["motivo"] == "cancelada":
             raise Cancelada
-        if fin["motivo"] in ("desconectado", "sin latidos"):
+        if fin["motivo"] == "sin contacto":
             raise red.Perdida("se cortó la conexión")
         if fin["motivo"] == "tiempo":
             self.avisar("se pasó del límite de %s s" % o["limite"])
@@ -183,9 +184,20 @@ class Ejecutor:
         if c and o.get("traer"):
             base.poner(self.id, estado="trayendo")
             destino = self.proy.raiz / o["traer_a"] if o.get("traer_a") else None
-            for ruta in copia.traer(pc, self.proy, c["n"], o["traer"], destino):
+            for ruta in copia.traer(pc, self.proy, c["n"], o["traer"], destino, self.cortar, self.avisar):
                 self.avisar("no hay «%s» para traer" % ruta)
         return fin
+
+    def _cuidar_tunel(self, pc, puertos, p, parar):
+        """Si se corta, lo vuelve a abrir."""
+        while not parar.wait(0.5):
+            if p.poll() is not None:
+                try:
+                    p = self._tunel(pc, puertos)
+                except Error:
+                    parar.wait(1)
+        p.terminate()
+        p.wait()
 
     def _tunel(self, pc, puertos):
         orden = red.ssh(pc) + ["-N", "-o", "ExitOnForwardFailure=yes"]
@@ -256,7 +268,7 @@ class Ejecutor:
                             o["excluir"] = []       # ya fallaron todas: que vuelva la que vuelva
                     self.avisar("vuelve a la cola")
                     base.poner(self.id, estado="espera", pc=None, opciones=json.dumps(o))
-        except Cancelada:
+        except (Cancelada, copia.Cortada):
             estado, codigo, nota = "cancelada", 130, "cancelada"
             self.avisar("cancelada")
         except Error as e:

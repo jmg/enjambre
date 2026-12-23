@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
-"""Prueba de punta a punta con 4 PCs simuladas (contenedores con SSH de verdad).
+"""Prueba de punta a punta con 4 PCs simuladas (contenedores con SSH de verdad),
+conectadas por un Wi-Fi simulado: demoras, señal que se va y conexiones que se cortan.
 
 Usa la red común de Docker, sin crear ninguna. Uso: python3 tests/simular.py [filtro]
 """
+import asyncio
 import hashlib
 import os
+import random
 import re
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 import urllib.request
@@ -23,6 +27,75 @@ MARCA = "enjsim%d" % os.getpid()
 HILOS = os.cpu_count() or 4
 
 
+IPS = {}
+LAZO = asyncio.new_event_loop()
+
+
+class Wifi:
+    """Entre ssh y la PC simulada. mudo: no pasa nada, sin avisar. cortado: se cae todo."""
+
+    def __init__(self, pc, mbs=25):
+        self.pc, self.mbs, self.mudo, self.cortado, self.pasados, self.abiertas = pc, mbs, False, False, 0, set()
+        self.puerto = asyncio.run_coroutine_threadsafe(self._abrir(), LAZO).result(5)
+
+    async def _abrir(self):
+        s = await asyncio.start_server(self._entra, "127.0.0.1", 0)
+        return s.sockets[0].getsockname()[1]
+
+    async def _entra(self, r, w):
+        if self.cortado:
+            w.transport.abort()
+            return
+        try:
+            r2, w2 = await asyncio.open_connection(IPS[self.pc], 22)
+        except OSError:
+            w.transport.abort()
+            return
+        self.abiertas |= {w, w2}
+        await asyncio.gather(self._pasar(r, w2), self._pasar(r2, w))
+        self.abiertas -= {w, w2}
+
+    async def _pasar(self, r, w):
+        cola = asyncio.Queue(64)
+
+        async def leer():
+            sale = 0
+            while True:
+                try:
+                    datos = await r.read(16384)
+                except OSError:
+                    datos = b""
+                demora = random.uniform(.002, .015) + (.1 if random.random() < .02 else 0)
+                sale = max(sale + len(datos) / (self.mbs * 1e6), time.monotonic() + demora)
+                await cola.put((sale, datos))
+                if not datos:
+                    return
+        tarea = asyncio.ensure_future(leer())
+        try:
+            while True:
+                sale, datos = await cola.get()
+                await asyncio.sleep(max(0, sale - time.monotonic()))
+                while self.mudo:
+                    await asyncio.sleep(.05)
+                if not datos:
+                    break
+                self.pasados += len(datos)
+                w.write(datos)
+                await w.drain()
+        except OSError:
+            pass
+        tarea.cancel()
+        w.close()
+
+    def cortar(self):
+        self.cortado = True
+        for w in list(self.abiertas):
+            LAZO.call_soon_threadsafe(w.transport.abort)
+
+    def volver(self):
+        self.mudo = self.cortado = False
+
+
 def sh(*a, **k):
     return subprocess.run(a, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=True, **k).stdout.strip()
 
@@ -32,26 +105,32 @@ def en_pc(pc, orden):
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout.strip()
 
 
+def configurar(archivo, redes):
+    archivo.write_text("".join(
+        "Host sim-%s\n HostName 127.0.0.1\n Port %d\n User jm\n IdentityFile %s/clave\n IdentitiesOnly yes\n"
+        " StrictHostKeyChecking no\n UserKnownHostsFile /dev/null\n LogLevel ERROR\n" % (pc, red.puerto, TMP)
+        for pc, red in redes.items()))
+
+
 def levantar():
     if not sh("docker", "images", "-q", "enjambre-pc"):
         sh("docker", "build", "-q", "--network", "host", "-t", "enjambre-pc", str(RAIZ / "tests"))
     sh("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(TMP / "clave"))
-    config = ""
 
     def una(i_pc):
         i, pc = i_pc
         nombre = "%s-%s" % (MARCA, pc)
         nucleos = ",".join(str((i * 3 + j) % HILOS) for j in range(min(4, HILOS)))
         sh("docker", "run", "-d", "--rm", "--name", nombre, "--hostname", "sim-" + pc, "--cpuset-cpus", nucleos,
-           "--memory", "3g", "enjambre-pc")
+           "--memory", "3g", "--init", "enjambre-pc")
         subprocess.run(["docker", "exec", "-i", "-u", "jm", nombre, "bash", "-c", "cat > ~/.ssh/authorized_keys"],
                        input=(TMP / "clave.pub").read_bytes(), check=True)
         return sh("docker", "inspect", "-f", "{{.NetworkSettings.Networks.bridge.IPAddress}}", nombre)
     with ThreadPoolExecutor(4) as g:
         for pc, ip in zip("abcd", g.map(una, enumerate("abcd"))):
-            config += ("Host sim-%s\n HostName %s\n User jm\n IdentityFile %s/clave\n IdentitiesOnly yes\n"
-                       " StrictHostKeyChecking no\n UserKnownHostsFile %s/hosts-%s\n LogLevel ERROR\n" % (pc, ip, TMP, TMP, pc))
-    (TMP / "ssh").write_text(config)
+            IPS[pc] = ip
+    threading.Thread(target=LAZO.run_forever, daemon=True).start()
+    configurar(TMP / "ssh", {pc: Wifi(pc) for pc in "abcd"})
     for pc in "abcd":
         for _ in range(50):
             if subprocess.run(["ssh", "-F", str(TMP / "ssh"), "-o", "BatchMode=yes", "sim-" + pc, "true"],
@@ -65,7 +144,7 @@ def levantar():
 class Caso:
     """Una cola y un proyecto propios."""
 
-    def __init__(self, nombre, pcs="ab", archivos=None):
+    def __init__(self, nombre, pcs="ab", archivos=None, redes=None, ajustes=None, tolerancia=90):
         self.dir = TMP / nombre
         self.p = self.dir / ("proyecto " + nombre)        # con espacio, a propósito
         self.p.mkdir(parents=True)
@@ -73,9 +152,11 @@ class Caso:
         cfg = self.dir / "cfg"
         cfg.mkdir()
         (cfg / "config.ini").write_text("".join(
-            "[pc sim-%s]\nssh = sim-%s\nopciones_ssh = -F %s/ssh\ndejar_memoria = 100M\n\n" % (x, x, TMP) for x in pcs))
-        self.env = {**os.environ, "ENJAMBRE_CONFIG": str(cfg), "ENJAMBRE_DATOS": str(self.dir / "datos"),
-                    "ENJAMBRE_SILENCIO": "6"}
+            "[pc sim-%s]\nssh = sim-%s\nopciones_ssh = -F %s\ndejar_memoria = 100M\ntolerancia = %d\n%s\n"
+            % (x, x, self.dir / "ssh" if redes else TMP / "ssh", tolerancia, (ajustes or {}).get(x, "")) for x in pcs))
+        if redes:
+            configurar(self.dir / "ssh", redes)
+        self.env = {**os.environ, "ENJAMBRE_CONFIG": str(cfg), "ENJAMBRE_DATOS": str(self.dir / "datos")}
         for ruta, texto in (archivos or {}).items():
             self.escribir(ruta, texto)
 
@@ -218,12 +299,12 @@ def t_cancelar_mata_todo():
 
 
 def t_se_muere_el_que_manda():
-    c = Caso("huerfana", archivos={"x": "x"})
+    c = Caso("huerfana", archivos={"x": "x"}, tolerancia=12)
     p = c.abrir("correr", "--cpus", "1", "--en", "sim-a", "sleep 5432")
     hasta(lambda: en_pc("a", "pgrep -f 'sleep 5432'"), que="arrancar")
     p.kill()
     p.communicate()
-    hasta(lambda: not en_pc("a", "pgrep -x sleep -a | grep 5432"), 15, "que se corte allá")
+    hasta(lambda: not en_pc("a", "pgrep -x sleep -a | grep 5432"), 25, "que se corte allá")
     assert "error" in c("cola", "-t")[1]
 
 
@@ -274,13 +355,95 @@ def t_puerto_y_vivo():
     p.communicate(timeout=20)
 
 
+def t_wifi_se_va_la_senal():
+    red = Wifi("a")
+    c = Caso("senal", pcs="a", archivos={"x": "x"}, redes={"a": red})
+    p = c.abrir("correr", "--cpus", "1", "echo x >> ~/veces-senal; for i in $(seq 130); do echo L$i; sleep 0.2; done")
+    hasta(lambda: en_pc("a", "cat ~/veces-senal"), que="arrancar")
+    time.sleep(1)
+    red.mudo = True
+    time.sleep(15)
+    red.volver()
+    time.sleep(3)
+    red.cortar()
+    time.sleep(3)
+    red.volver()
+    o, e = p.communicate(timeout=60)
+    o, e = o.decode(), e.decode()
+    igual((p.returncode, o.split()), (0, ["L%d" % i for i in range(1, 131)]), e)
+    igual(en_pc("a", "cat ~/veces-senal"), "x")
+    igual(e.count("volvió la conexión"), 2, e)
+
+
+def t_wifi_copia_cortada():
+    red = Wifi("b", mbs=8)
+    c = Caso("copia", pcs="b", redes={"b": red})
+    datos = os.urandom(40_000_000)
+    (c.p / "grande.bin").write_bytes(datos)
+    p = c.abrir("correr", "--cpus", "1", "sha256sum grande.bin")
+    hasta(lambda: red.pasados > 15e6, que="copiar")
+    red.cortar()
+    time.sleep(3)
+    red.volver()
+    o, e = p.communicate(timeout=60)
+    igual((p.returncode, o.decode().split()[:1]), (0, [hashlib.sha256(datos).hexdigest()]), e.decode())
+    assert red.pasados < 52e6, "copió de nuevo desde cero: %d" % red.pasados
+
+
+def t_wifi_nunca_corre_en_dos():
+    red = Wifi("a")
+    c = Caso("doble", pcs="ab", archivos={"x": "x"}, redes={"a": red, "b": Wifi("b")}, tolerancia=12,
+             ajustes={"a": "preferencia = 50\n"})
+    p = c.abrir("correr", "--cpus", "1", "for i in $(seq 80); do date +%s.%N >> ~/doble; sleep 0.1; done; hostname")
+    hasta(lambda: en_pc("a", "cat ~/doble"), que="arrancar en a")
+    red.mudo = True
+    o, e = p.communicate(timeout=70)
+    igual((p.returncode, o.decode().strip()), (0, "sim-b"), e.decode())
+    ultimo, primero = float(en_pc("a", "tail -1 ~/doble")), float(en_pc("b", "head -1 ~/doble"))
+    assert ultimo < primero, "corrió en las dos a la vez: %.1f s" % (ultimo - primero)
+
+
+def t_wifi_puerto_vuelve():
+    red = Wifi("b")
+    c = Caso("tunel", pcs="b", archivos={"index.html": "hola"}, redes={"b": red})
+    puerto = 41000 + os.getpid() % 9000
+    p = c.abrir("correr", "--cpus", "1", "--puerto", "%d:3100" % puerto, "python3 -m http.server 3100 --bind 127.0.0.1")
+
+    def leer():
+        try:
+            return urllib.request.urlopen("http://127.0.0.1:%d/" % puerto, timeout=2).read()
+        except OSError:
+            return b""
+    hasta(lambda: leer() == b"hola", que="abrir")
+    red.cortar()
+    igual(leer(), b"")
+    time.sleep(2)
+    red.volver()
+    hasta(lambda: leer() == b"hola", 25, "que vuelva el puerto")
+    red.mudo = True
+    time.sleep(1)
+    p.send_signal(signal.SIGINT)
+    p.communicate(timeout=30)
+    igual(p.returncode, 130)
+    red.volver()
+
+
+def t_pantalla_lenta_no_es_corte():
+    c = Caso("lenta", archivos={"x": "x"})
+    p = c.abrir("correr", "--cpus", "1", "seq 1 900000")
+    primero = os.read(p.stdout.fileno(), 1000)     # sin búfer: communicate() no lo vería
+    time.sleep(15)
+    o, e = p.communicate(timeout=60)
+    igual(hashlib.sha256(primero + o).hexdigest(),
+          hashlib.sha256("".join("%d\n" % i for i in range(1, 900001)).encode()).hexdigest(), e.decode())
+    assert "se cortó" not in e.decode(), e
+
+
 def t_zz_pc_apagada_y_congelada():
     """Primero se congela c (sin cerrar la conexión); después se apaga."""
-    c = Caso("caida", pcs="cd", archivos={"x": "x"})
-    orden = "hostname; sleep 6; echo TERMINO-$(hostname)"
+    c = Caso("caida", pcs="cd", archivos={"x": "x"}, tolerancia=12, ajustes={"c": "preferencia = 50\n"})
+    orden = "hostname; sleep 9; echo TERMINO-$(hostname)"
     c("correr", "--cpus", "1", "--en", "sim-d", "true")
-    cfg = Path(c.env["ENJAMBRE_CONFIG"], "config.ini")
-    cfg.write_text(cfg.read_text().replace("[pc sim-c]\n", "[pc sim-c]\npreferencia = 50\n"))
     p = c.abrir("correr", "--cpus", "1", orden)
     hasta(lambda: en_pc("c", "pgrep -x sleep"), que="arrancar en c")
     sh("docker", "pause", MARCA + "-c")
@@ -289,9 +452,7 @@ def t_zz_pc_apagada_y_congelada():
     assert p.returncode == 0 and "TERMINO-sim-d" in o and "TERMINO-sim-c" not in o and "se perdió sim-c" in e, (o, e)
     sh("docker", "unpause", MARCA + "-c")
     hasta(lambda: not en_pc("c", "ls ~/.enjambre/activos"), 20, "que c suelte lo suyo")
-    c2 = Caso("apagada", pcs="cd", archivos={"x": "x"})
-    cfg2 = Path(c2.env["ENJAMBRE_CONFIG"], "config.ini")
-    cfg2.write_text(cfg2.read_text().replace("[pc sim-c]\n", "[pc sim-c]\npreferencia = 50\n"))
+    c2 = Caso("apagada", pcs="cd", archivos={"x": "x"}, tolerancia=12, ajustes={"c": "preferencia = 50\n"})
     p = c2.abrir("partir", "--cpus", "1", "--memoria", "100M", "--partes", "6", "--todo", "sleep 3; echo HECHA-{parte}-$(hostname)")
     hasta(lambda: en_pc("c", "pgrep -x sleep"), que="arrancar en c")
     sh("docker", "kill", MARCA + "-c")
@@ -317,7 +478,7 @@ def principal():
             except Exception:
                 malos.append(par[0])
                 print("✗ %s (%.1f s)\n%s" % (par[0][2:], time.time() - t, traceback.format_exc(limit=-3)[-3000:]), flush=True)
-        with ThreadPoolExecutor(5) as g:
+        with ThreadPoolExecutor(8) as g:
             list(g.map(uno, casos))
     finally:
         subprocess.run("docker rm -f $(docker ps -aq -f name=%s-)" % MARCA, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

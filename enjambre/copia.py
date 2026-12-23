@@ -8,12 +8,18 @@ import os
 import re
 import shlex
 import subprocess
+import time
 
 from .config import Error
-from .red import Perdida, ssh
+from .red import insistir, ssh
+
+class Cortada(Exception):
+    """Se canceló mientras no había conexión."""
+
 
 NUNCA = ["node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
-         ".next", ".nuxt", ".turbo", ".parcel-cache", ".git", ".godot", "enjambre-resultados"]
+         ".next", ".nuxt", ".turbo", ".parcel-cache", ".git", ".godot", "enjambre-resultados",
+         ".enjambre-parcial"]
 CLAVES_NO = [".env", ".env.*"]
 CLAVES_SI = [".env.example", ".env.ejemplo", ".env.sample", ".env.test", ".env.testing"]
 
@@ -39,21 +45,34 @@ def claves_sin_copiar(proy):
     return sorted(f.name for f in proy.raiz.glob(".env*") if f.is_file() and f.name not in CLAVES_SI)
 
 
-def _rsync(pc, args, limite=1800):
-    orden = ["rsync", "-a", "-z", "-s", "--timeout=30", "-e", shlex.join(ssh(pc)), *args]
-    r = subprocess.run(orden, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=limite,
-                       start_new_session=True)
-    texto = r.stderr.decode("utf-8", "replace").strip()
-    if r.returncode in (10, 12, 30, 35, 255):
-        raise Perdida("se cortó la copia: " + (texto.splitlines() or ["sin detalle"])[-1][:200])
-    return r.returncode, r.stdout.decode("utf-8", "replace"), texto
+def _rsync(pc, args, cortar=None, avisar=None):
+    """Con cortes en el medio sigue desde donde iba, también dentro de un archivo grande."""
+    orden = ["rsync", "-a", "-z", "-s", "--timeout=15", "--partial-dir=.enjambre-parcial",
+             "-e", shlex.join(ssh(pc)), *args]
+    final = {}
+
+    def intento():
+        inicio = time.monotonic()
+        r = subprocess.run(orden, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        texto = r.stderr.decode("utf-8", "replace").strip()
+        if time.monotonic() - inicio > 20:
+            final["avance"] = time.monotonic() - 15     # estuvo copiando hasta hace poco
+        if r.returncode in (10, 12, 30, 35, 255):
+            lineas = [x for x in texto.splitlines() if not x.startswith("rsync")] or texto.splitlines()
+            return "se cortó la copia: " + (lineas or ["sin detalle"])[-1][:200]
+        final["r"] = r.returncode, r.stdout.decode("utf-8", "replace"), texto
+        return None
+    empezo = time.monotonic()
+    if not insistir(pc, intento, cortar, avisar, lambda: final.get("avance", empezo)):
+        raise Cortada
+    return final["r"]
 
 
-def llevar(pc, proy, n):
+def llevar(pc, proy, n, cortar=None, avisar=None):
     destino = carpeta(proy, n)
     codigo, salida, error = _rsync(pc, [
         "--delete", "--stats", "--rsync-path=mkdir -p %s && rsync" % shlex.quote(destino),
-        *filtros(proy), "%s/" % proy.raiz, "%s:%s/" % (pc.ssh, destino)])
+        *filtros(proy), "%s/" % proy.raiz, "%s:%s/" % (pc.ssh, destino)], cortar, avisar)
     if codigo not in (0, 24):       # 24: un archivo se borró mientras copiaba
         raise Error("No pude copiar el proyecto a %s: %s" % (pc.nombre, error[-400:]))
     m = re.search(r"Total transferred file size: ([\d.,]+)", salida)
@@ -67,14 +86,15 @@ def ruta_valida(ruta):
     return ruta.rstrip("/")
 
 
-def traer(pc, proy, n, rutas, destino=None):
+def traer(pc, proy, n, rutas, destino=None, cortar=None, avisar=None):
     """Trae rutas del proyecto. Nunca borra acá. Devuelve las que no estaban."""
     faltan = []
     for ruta in map(ruta_valida, rutas):
         madre = os.path.dirname(ruta)
         aca = (destino or proy.raiz) / madre
         aca.mkdir(parents=True, exist_ok=True)
-        codigo, _, error = _rsync(pc, ["%s:%s/%s" % (pc.ssh, carpeta(proy, n), ruta), "%s/" % aca])
+        codigo, _, error = _rsync(pc, ["%s:%s/%s" % (pc.ssh, carpeta(proy, n), ruta), "%s/" % aca],
+                                  cortar, avisar)
         if codigo == 23 and "No such file" in error:
             faltan.append(ruta)
         elif codigo not in (0, 24):

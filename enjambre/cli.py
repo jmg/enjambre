@@ -369,10 +369,10 @@ def probar(pc):
             tardo = max(0.01, time.monotonic() - inicio - vacio)
             if r.returncode == 0:
                 v = 24 / tardo
-                print("%s Red: %.0f MB/s%s" % ("✓" if v > 40 else "-", v,
-                                               "" if v > 40 else ". Es lento: conviene cable en las dos PCs"))
+                print("%s Red: %.0f MB/s y %.1f s por conexión. Un proyecto de 100 MB tarda unos %.0f s la primera vez; "
+                      "después van solo los cambios" % ("✓" if v > 3 else "-", v, vacio, 100 / v))
         except subprocess.TimeoutExpired:
-            print("✗ Red: menos de 1 MB/s. Conviene cable en las dos PCs")
+            print("- Red: menos de 1 MB/s, la primera copia de cada proyecto va a tardar")
     return 1 if falta_rsync else 0
 
 

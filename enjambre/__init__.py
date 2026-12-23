@@ -1,2 +1,2 @@
 """enjambre: reparte trabajo entre varias PCs con Ubuntu, por SSH."""
-VERSION = "0.1.0"
+VERSION = "0.2.0"

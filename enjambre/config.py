@@ -39,6 +39,13 @@ class PC:
     preferencia: float = 0
     antes: str = ""
     activa: bool = True
+    tolerancia: int = 90       # s que se espera a que vuelva la conexión
+
+    @property
+    def corte(self):
+        """s sin noticias tras los que la PC corta la tarea por su cuenta. Es menos que la
+        tolerancia: cuando se la manda a otra, en esta ya no corre."""
+        return self.tolerancia - 15 if self.tolerancia >= 40 else self.tolerancia * 0.5
 
     @property
     def local(self):
@@ -85,7 +92,8 @@ def pcs(todas=False):
                 pc = PC(_nombre_valido(seccion[3:].strip()), _ssh_valido(s.get("ssh", "").strip()),
                         s.get("opciones_ssh", "").split(), s.getint("max_cpus", 0),
                         s.getint("dejar_cpus", 0), megas(s.get("dejar_memoria", "1G")),
-                        s.getfloat("preferencia", 0), s.get("antes", ""), s.getboolean("activa", True))
+                        s.getfloat("preferencia", 0), s.get("antes", ""), s.getboolean("activa", True),
+                        max(10, s.getint("tolerancia", 90)))
             except ValueError as e:
                 raise Error("%s, [%s]: %s" % (ARCHIVO, seccion, e))
             if pc.activa or todas:
