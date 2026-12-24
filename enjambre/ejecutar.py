@@ -156,7 +156,7 @@ class Ejecutor:
             if fin["motivo"] == "cancelada":
                 raise Cancelada
             if fin["motivo"] == "sin contacto":
-                raise red.Perdida("se cortó la conexión")
+                raise red.Suelta("se cortó la conexión")
             if fin["codigo"]:
                 self.mostrar("e", b"".join(cola)[-3000:])
                 raise Error("No se pudieron instalar las dependencias en %s (código %s)."
@@ -197,7 +197,7 @@ class Ejecutor:
         if fin["motivo"] == "cancelada":
             raise Cancelada
         if fin["motivo"] == "sin contacto":
-            raise red.Perdida("se cortó la conexión")
+            raise red.Suelta("se cortó la conexión")
         if fin["motivo"] == "tiempo":
             self.avisar("se pasó del límite de %s s" % o["limite"])
             fin["codigo"] = 124
@@ -301,7 +301,8 @@ class Ejecutor:
                             break
                         base.poner(self.id, estado="espera", pc=None, opciones=json.dumps(o))
                         continue
-                    red.marcar_caida(pc, str(e))
+                    if not isinstance(e, red.Suelta):
+                        red.marcar_caida(pc, str(e))
                     self.avisar("se perdió %s: %s" % (pc.nombre, e))
                     if t["intentos"] > o.get("reintentos", 2):
                         codigo, nota = 75, "se perdió la PC: %s" % e

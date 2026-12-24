@@ -1,13 +1,18 @@
 import json
 import os
+import shutil
+import signal
+import struct
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from enjambre import base, config, copia, partir, reparto
+from enjambre import agente, base, config, copia, partir, red, reparto
 from enjambre.config import PC, Error
 
 
@@ -265,6 +270,230 @@ class Textos(unittest.TestCase):
         self.assertEqual(partir.rango("1-10", 4), [(1, 4), (5, 8), (9, 10)])
         with self.assertRaises(Error):
             partir.rango("9-2", 1)
+
+
+def vivo(pid):
+    return bool(agente.inicio_de(int(pid)))
+
+
+def hasta(f, que, limite=30):
+    fin = time.monotonic() + limite
+    while time.monotonic() < fin:
+        if f():
+            return
+        time.sleep(0.02)
+    raise AssertionError("no pasó a tiempo: " + que)
+
+
+class Conexion:
+    """Una conexión con la parte de allá, que habla como red.py pero cuando uno quiere."""
+
+    def __init__(self, casa, cmd, antes="", **tarea):
+        self.p = subprocess.Popen([sys.executable, "-I", "-c", antes + red.ARRANQUE, "correr"], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={**os.environ, "HOME": str(casa)})
+        self.mandar(red._sobre() + json.dumps({"uid": "x-1", "dir": "", "cmd": cmd, "nueva": True, **tarea}).encode() + b"\n")
+        self.datos, self.cuando = b"", 0
+        threading.Thread(target=self._leer, daemon=True).start()
+        hasta(lambda: self.datos or self.p.poll() is not None, "contestar")
+
+    def _leer(self):
+        for d in iter(lambda: self.p.stdout.read1(65536), b""):
+            self.cuando = time.monotonic()
+            self.datos += d
+
+    def mandar(self, texto):
+        try:
+            self.p.stdin.write(texto)
+            self.p.stdin.flush()
+        except OSError:
+            pass
+
+    def latir(self):
+        self.mandar(b"%d %f %f\n" % (len(self.datos), self.cuando, time.monotonic()))
+
+    def tramas(self, tipo):
+        d, salida = self.datos[len(agente.MAGIA):], []
+        while len(d) >= 5 and len(d) >= 5 + struct.unpack(">I", d[1:5])[0]:
+            n = 5 + struct.unpack(">I", d[1:5])[0]
+            salida += [d[5:n]] if d[:1] == tipo else []
+            d = d[n:]
+        return salida
+
+    def fin(self):
+        hasta(lambda: self.tramas(b"f") or self.p.poll() is not None, "terminar")
+        time.sleep(0.05)
+        return json.loads(self.tramas(b"f")[0]) if self.tramas(b"f") else self.p.returncode
+
+    def cerrar(self):
+        self.p.kill()
+        self.p.wait()
+        self.p.stdin.close()
+
+
+class Agente(unittest.TestCase):
+    def setUp(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)          # sin su carpeta, además, se corta lo que haya quedado
+        self.d = Path(t.name).resolve()
+
+    def entrar(self, cmd="", **k):
+        c = Conexion(self.d, cmd, **k)
+        self.addCleanup(c.p.stdout.close)
+        self.addCleanup(c.cerrar)
+        return c
+
+    def leer(self, nombre):
+        f = self.d / nombre
+        hasta(lambda: f.exists() and f.read_text().endswith("\n"), nombre)
+        return f.read_text().split()
+
+    def test_no_queda_nada_suelto_y_corre_como_siempre(self):
+        """Lo que se suelta solo, un proceso con un nombre cortado al medio, y las señales."""
+        shutil.copy("/bin/sleep", self.d / ("a" * 14 + "ñ"))
+        c = self.entrar("trap 'echo HUP' HUP; kill -HUP $$; cat /proc/$PPID/comm; ./a*ñ 300 & (setsid sh -c '"
+                        "echo $$ > suelto; exec sleep 300' >/dev/null 2>&1 &); until [ -s suelto ]; do sleep 0.1; done; sleep 0.1")
+        c.latir()
+        self.assertEqual((c.fin()["codigo"], b"".join(c.tramas(b"o"))), (0, b"HUP\nenjambre\n"))
+        self.assertFalse(vivo(self.leer("suelto")[0]))
+
+    def test_corre_una_sola_vez(self):
+        """Un pedido o un latido que llegan tarde no la lanzan de nuevo, y si otra conexión la está lanzando no se pierde."""
+        cmd = "echo x >> veces"
+        tarde, muda = self.entrar(cmd), self.entrar(cmd)
+        time.sleep(0.5)
+        self.assertFalse((self.d / "veces").exists(), "arrancó sin saber si alguien la espera")
+        muda.cerrar()
+        c = self.entrar(cmd)            # la carpeta ya está
+        c.latir()
+        self.assertEqual(c.fin()["codigo"], 0)
+        c.mandar(b"listo\n")
+        c.p.wait(20)
+        tarde.latir()
+        self.entrar(cmd)                # otro pedido viejo
+        time.sleep(1)
+        self.assertEqual(self.leer("veces"), ["x"])
+
+    def test_un_latido_atrasado_no_la_mantiene_viva(self):
+        c = self.entrar("echo $$ > pid; exec sleep 300", corte=2)
+        c.latir()
+        pid, n, cuando = self.leer("pid")[0], len(c.datos), c.cuando
+        fin = time.monotonic() + 3
+        while time.monotonic() < fin:       # no recibe nada nuevo porque se frenó la pantalla (less), pero está
+            viejo = b"%d %f %f\n" % (n, cuando, time.monotonic())
+            c.mandar(viejo)
+            time.sleep(0.1)
+        self.assertTrue(vivo(pid))
+        hasta(lambda: c.mandar(viejo) or not vivo(pid), "que se corte", 10)
+        self.assertEqual(c.fin()["motivo"], "sin contacto")
+
+    def test_se_durmio_la_pc(self):
+        """La propia: sigue, porque también se durmió el que manda. Otra: la corta apenas despierta."""
+        reloj = "import os,time;r=time.clock_gettime;time.clock_gettime=lambda c:r(c)+100*os.path.exists(%r)\n"
+        for local in (True, False):
+            with self.subTest(local=local):
+                (self.d / "seguir").unlink(missing_ok=True)
+                c = self.entrar("trap '' TERM; echo $$ > pid%d; until [ -e seguir ]; do sleep 0.1; done" % local, uid="d-%d" % local,
+                                local=local, antes=reloj % str(self.d / ("durmio%d" % local)))
+                c.latir()
+                pid = self.leer("pid%d" % local)[0]
+                viejo = b"%d %f %f\n" % (len(c.datos), c.cuando, time.monotonic())
+                (self.d / ("durmio%d" % local)).touch()
+                if not local:
+                    hasta(lambda: c.mandar(viejo) or not vivo(pid), "cortarla de una, sin esperar a que haga caso", 4)
+                time.sleep(1)
+                (self.d / "seguir").touch()
+                self.assertEqual(c.fin()["motivo"], None if local else "sin contacto")
+
+    def test_corte_de_luz_se_lleva_el_final(self):
+        """Queda la marca de que terminó, pero no todo lo que escribió."""
+        for uid, queda in (("un-poco", 1000), ("nada", 0)):
+            with self.subTest(uid):
+                self.entrar("seq 1000", uid=uid).latir()
+                hasta(lambda: list(self.d.glob(".enjambre/tareas/%s/fin*" % uid)), "terminar")
+                os.truncate(self.d / ".enjambre/tareas" / uid / "salida", queda)
+                self.assertEqual(self.entrar(nueva=False, uid=uid).fin(), 3)
+
+    def test_borran_su_carpeta(self):
+        for conectada in (True, False):
+            with self.subTest(conectada=conectada):
+                c = self.entrar("setsid sleep 300 & echo $! $$ > pid; exec sleep 300", corte=60)
+                c.latir()
+                pids = self.leer("pid")
+                if not conectada:
+                    c.cerrar()
+                shutil.rmtree(self.d / ".enjambre")
+                if not conectada:
+                    c = self.entrar(nueva=False)
+                if conectada:
+                    self.assertEqual(c.fin()["motivo"], "sin contacto")
+                else:
+                    self.assertEqual(c.fin(), 3)
+                hasta(lambda: not any(map(vivo, pids)), "que se corte", 5)
+                (self.d / "pid").unlink()
+
+    def test_mueren_el_que_la_maneja_y_el_que_manda(self):
+        c = self.entrar("setsid sleep 300 & echo $PPID $! $$ > pid; exec sleep 300")
+        c.latir()
+        maneja, *pids = self.leer("pid")
+        c.cerrar()
+        with mock.patch.multiple(agente, ACTIVOS=str(self.d / ".enjambre/activos"), TAREAS=str(self.d / ".enjambre/tareas")):
+            self.assertEqual([a["uid"] for a in agente.activos()], ["x-1"])
+            os.kill(int(maneja), signal.SIGKILL)
+            hasta(lambda: not vivo(maneja), "morir")
+            self.assertTrue(all(map(vivo, pids)))
+            self.assertEqual(agente.activos(), [])
+        self.assertFalse(any(map(vivo, pids)))
+
+    def test_se_llena_el_disco_al_arrancar(self):
+        """No importa en qué momento: no puede quedar corriendo sin que nadie la maneje."""
+        lleno = ("import os;mover=os.rename;van=[]\ndef f(*a):\n van.append(1)\n if len(van)==%d: raise OSError(28,'lleno')\n"
+                 " mover(*a)\nos.rename=f\n")
+        for vez in (1, 2, 3):
+            with self.subTest(vez):
+                c = self.entrar("echo $$ > pid; sleep 1; exec sleep 2", antes=lleno % vez, uid="l-%d" % vez)
+                c.latir()
+                fin = c.fin()
+                self.assertIn(fin if isinstance(fin, int) else fin["codigo"], (4, 0))
+                if (self.d / "pid").exists():
+                    self.assertFalse(vivo(self.leer("pid")[0]))
+                    (self.d / "pid").unlink()
+
+    def test_no_se_la_da_por_perdida_si_puede_estar_corriendo(self):
+        """Volver a entrar puede fallar de cualquier forma: hasta la tolerancia, no va a otra PC."""
+        def sesion(pc, tarea, e, *a):
+            e["entro"] = entro
+            return 255, "Host key verification failed."
+        for entro in (True, False):
+            inicio = time.monotonic()
+            with mock.patch.object(red, "_sesion", sesion), self.assertRaises(red.Perdida):
+                red.correr(PC("a", "a", tolerancia=1), {"uid": "x"}, None)
+            self.assertEqual(time.monotonic() - inicio > 1, entro)
+
+    def test_matan_la_parte_conectada_de_esta_pc(self):
+        """Un «pkill python3» de la propia tarea: vuelve a entrar y sigue."""
+        with mock.patch.dict(os.environ, HOME=str(self.d)):
+            salida = []
+            fin = red.correr(PC("aca"), {"uid": "x-1", "dir": "", "cmd": "echo UNO; ps -o pid= --ppid %d | xargs kill -9; sleep 1; "
+                                         "echo DOS" % os.getpid()}, lambda canal, datos: salida.append(datos))
+        self.assertEqual((fin["codigo"], b"".join(salida)), (0, b"UNO\nDOS\n"))
+
+
+class Memoria(unittest.TestCase):
+    def test_cuenta_lo_que_usa_de_verdad(self):
+        """Lo reservado y todavía sin usar no está libre, sea de esta cola o de otra PC. Y lo que usa se
+        toma de la misma medida que lo disponible: lo último que avisó la tarea puede ser más nuevo."""
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(config, "DIR_DATOS", Path(d)):
+            id_ = base.crear("x", config.Proyecto(Path(d)), memoria=1500)
+            base.poner(id_, estado="corriendo", pc="a", intentos=1, usada=1500)
+            for uid in (base.uid_alla(base.tarea(id_)), "ajena-1"):
+                for usada, libre in ((0, 1300), (1500, 2800)):
+                    m = medida(disp=2800)
+                    m["activos"] = [{"uid": uid, "cpus": 1, "memoria": 1500, "usada": usada, "gpu": False}]
+                    if uid == "ajena-1":
+                        base.poner(id_, estado="lista", termino=time.time())
+                    with base.abrir() as con:
+                        r = base.reservas(con, {"a": m})["a"]
+                    self.assertEqual(reparto.capacidad(PC("a", "a", dejar_memoria=0), m, r)["memoria"], libre, uid)
 
 
 if __name__ == "__main__":

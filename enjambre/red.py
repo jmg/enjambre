@@ -29,6 +29,10 @@ class Perdida(Exception):
     """Se perdió la PC: la tarea puede ir a otra."""
 
 
+class Suelta(Perdida):
+    """La PC contesta y ahí ya no corre: no hace falta esperarla."""
+
+
 class Rechazo(Perdida):
     """ssh no pudo entrar."""
 
@@ -63,7 +67,7 @@ def revisada(m):
     return {**{k: str(m[k]) for k in ("host", "python", "arranque")},
             **{k: n(m[k]) for k in ("cpus", "uso", "carga", "memoria", "disponible", "disco_libre")},
             "gpus": [{"nombre": str(g["nombre"]), **{k: n(g[k]) for k in ("memoria", "libre", "uso")}} for g in m["gpus"]],
-            "activos": [{"uid": str(a["uid"]), "cpus": n(a["cpus"]), "memoria": n(a["memoria"]), "gpu": bool(a["gpu"])}
+            "activos": [{"uid": str(a["uid"]), "gpu": bool(a["gpu"]), **{k: n(a[k]) for k in ("cpus", "memoria", "usada")}}
                         for a in m["activos"]]}
 
 
@@ -200,8 +204,11 @@ def correr(pc, tarea, salida, medida=None, cortar=None, avisar=None):
         if e["fin"]:
             return e["fin"]
         if codigo == 3:
-            raise Perdida("la PC se reinició o perdió la tarea")
-        if pc.local or (not e["entro"] and codigo not in (255, None)) or any(x in error for x in SIN_VUELTA):
+            raise Suelta("la PC se reinició o perdió la tarea")
+        if codigo == 4 or "No space left on device" in error or "Disk quota exceeded" in error:
+            raise SinLugar("no le queda lugar en el disco")
+        # Si alguna vez entró, puede estar corriendo allá: hasta la tolerancia no se la puede dar por perdida.
+        if not e["entro"] and (pc.local or codigo not in (255, None) or any(x in error for x in SIN_VUELTA)):
             raise Perdida(error)
         if e["atrasada"]:
             try:
@@ -226,6 +233,7 @@ def _sesion(pc, tarea, e, salida, medida, cortar, volvio):
                          stderr=subprocess.PIPE, start_new_session=True)   # Ctrl-C lo manejamos nosotros
     errores = [b""]
     vista, mostrando = [time.monotonic()], [False]
+    llego = [(0, 0)]                    # bytes de esta conexión, desde MAGIA, y cuándo
 
     def leer_errores():
         for linea in p.stderr:
@@ -235,7 +243,9 @@ def _sesion(pc, tarea, e, salida, medida, cortar, volvio):
         datos = p.stdout.read(n)
         if len(datos) < n:
             raise EOFError
-        vista[0] = e["vista"] = time.monotonic()
+        vista[0] = e["vista"] = ahora = time.monotonic()
+        if llego[0][0]:
+            llego[0] = llego[0][0] + n, ahora
         return datos
 
     def leer():
@@ -244,6 +254,8 @@ def _sesion(pc, tarea, e, salida, medida, cortar, volvio):
             while not visto.endswith(MAGIA):        # se saltea lo que imprima un .bashrc
                 visto = (visto + exacto(1))[-len(MAGIA):]
             e["entro"] = True
+            llego[0] = len(MAGIA), time.monotonic()
+            latir()                             # recién con esto la lanza
             volvio()
             while True:
                 tipo, largo = struct.unpack(">cI", exacto(5))
@@ -272,12 +284,15 @@ def _sesion(pc, tarea, e, salida, medida, cortar, volvio):
         except (OSError, ValueError):
             pass
 
+    def latir():
+        mandar(b"%d %.3f %.3f\n" % (*llego[0], e["vista"]))
+
     hilos = [threading.Thread(target=f, daemon=True) for f in (leer, leer_errores)]
     for h in hilos:
         h.start()
     tirada = False
     try:
-        mandar(_sobre() + json.dumps({**tarea, "desde": e["desde"], "nueva": not e["entro"]}).encode() + b"\n")
+        mandar(_sobre() + json.dumps({**tarea, "desde": e["desde"], "nueva": not e["desde"]}).encode() + b"\n")
         proximo, pedido = 0, 0
         while hilos[0].is_alive():
             ahora = time.monotonic()
@@ -293,7 +308,9 @@ def _sesion(pc, tarea, e, salida, medida, cortar, volvio):
                 break
             if ahora >= proximo:
                 proximo = ahora + 3
-                mandar(b"cortar\n" if pedido else b"\n")
+                latir()
+                if pedido:
+                    mandar(b"cortar\n")
             hilos[0].join(0.1)
         if e["roto"]:                   # no se pudo mostrar o guardar la salida: que no siga allá
             mandar(b"cortar\n")

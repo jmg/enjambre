@@ -120,7 +120,10 @@ def reservas(con, medidas):
     salida, propias = {}, set()
     marcas = ",".join("?" * len(ACTIVAS))
     for f in con.execute("SELECT * FROM tareas WHERE estado IN (%s)" % marcas, ACTIVAS):
-        salida.setdefault(f["pc"], []).append(pedido(f))
+        # Lo que usaba cuando se midió lo disponible: con un dato más nuevo, se contaría como libre lo que ya tomó.
+        usada = [a.get("usada", 0) for a in medidas.get(f["pc"], {}).get("activos", [])
+                 if a["uid"] in (uid_alla(f), uid_alla(f, True))]
+        salida.setdefault(f["pc"], []).append({**pedido(f), "usada": sum(usada)})
         propias.add(f["uid"])
     # La medida puede ser de hace unos segundos: las propias que ya terminaron bien no cuentan.
     terminadas = {f["uid"] for f in con.execute(
@@ -130,7 +133,7 @@ def reservas(con, medidas):
             if a["uid"].split("-")[0] not in propias | terminadas:
                 salida.setdefault(nombre, []).append(
                     {"uid": a["uid"], "cpus": a["cpus"], "memoria": a["memoria"], "gpu": a["gpu"],
-                     "usada": a["memoria"]})
+                     "usada": a.get("usada", 0)})
     return salida
 
 

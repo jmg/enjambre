@@ -29,10 +29,12 @@ HILOS = os.cpu_count() or 4
 PCS = "abcde"        # la e casi no tiene disco
 IPS = {}
 LAZO = asyncio.new_event_loop()
+DISCO_E = threading.Lock()
 
 
 class Wifi:
-    """Entre ssh y la PC simulada. mudo: no pasa nada, sin avisar. cortado: se cae todo."""
+    """Entre ssh y la PC simulada. mudo: no pasa nada, sin avisar; "vuelta": no pasa lo que
+    contesta la PC. cortado: se cae todo."""
 
     def __init__(self, pc, mbs=25):
         self.pc, self.mbs, self.mudo, self.cortado, self.pasados, self.abiertas = pc, mbs, False, False, 0, set()
@@ -52,10 +54,10 @@ class Wifi:
             w.transport.abort()
             return
         self.abiertas |= {w, w2}
-        await asyncio.gather(self._pasar(r, w2), self._pasar(r2, w))
+        await asyncio.gather(self._pasar(r, w2, True), self._pasar(r2, w, "vuelta"))
         self.abiertas -= {w, w2}
 
-    async def _pasar(self, r, w):
+    async def _pasar(self, r, w, sentido):
         cola = asyncio.Queue(64)
 
         async def leer():
@@ -75,7 +77,7 @@ class Wifi:
             while True:
                 sale, datos = await cola.get()
                 await asyncio.sleep(max(0, sale - time.monotonic()))
-                while self.mudo:
+                while self.mudo in (True, sentido):
                     await asyncio.sleep(.05)
                 if not datos:
                     break
@@ -188,6 +190,14 @@ class Caso:
             p.kill()
             raise AssertionError("se colgó: %s\n%s" % (args, p.communicate()))
         return p.returncode, o.decode("utf-8", "replace"), e.decode("utf-8", "replace")
+
+
+def llena_el_disco(caso):
+    """De a uno: todos usan el de la e."""
+    def con_turno():
+        with DISCO_E:
+            caso()
+    return con_turno
 
 
 def igual(a, b, extra=""):
@@ -491,6 +501,7 @@ def t_raro_salida_cerrada():
     hasta(lambda: not en_pc("a", "pgrep -f yes-head"), 15, "que se corte allá")
 
 
+@llena_el_disco
 def t_raro_disco_lleno_corriendo():
     c = Caso("lleno", pcs="e", archivos={"x": "x"})
     cod, o, e = c("correr", "--cpus", "1", "--una-vez", "head -c 90000000 /dev/zero; echo LISTO >&2", limite=60)
@@ -499,6 +510,7 @@ def t_raro_disco_lleno_corriendo():
     igual(c("correr", "--cpus", "1", "echo sigue-sirviendo")[:2], (0, "sigue-sirviendo\n"))
 
 
+@llena_el_disco
 def t_raro_disco_lleno_copiando():
     c = Caso("nocabe", pcs="de", archivos={"x": "x"}, ajustes={"e": "preferencia = 50\n"})
     (c.p / "grande.bin").write_bytes(os.urandom(70_000_000))
@@ -878,6 +890,56 @@ def t_seguro_pc_que_contesta_mal():
         assert "sim-b" in o, (malo[:30], cod, o, e)
         cod, o, e = sin_traza(c, "correr", "--cpus", "1", "--memoria", "50M", "hostname")
         igual((cod, o), (0, "sim-b\n"), e)
+
+
+def t_wifi_llegan_latidos_viejos():
+    """Lo que quedó en el camino llega cuando enjambre ya no espera a esa PC, y no tiene que mantener viva la tarea."""
+    red = Wifi("a")
+    c = Caso("latidos", redes={"a": red, "b": Wifi("b")}, tolerancia=50, ajustes={"a": "preferencia = 50\n"})
+    p = c.abrir("correr", "--sin-copiar", "--cpus", "1", "while date +%s.%N >> ~/latidos; do [ $(hostname) = sim-a ] || exit 0; sleep 0.1; done")
+    hasta(lambda: en_pc("a", "cat ~/latidos"), que="arrancar en a")
+    time.sleep(4)
+    red.mudo = True
+    time.sleep(28)
+    red.mudo = "vuelta"
+    o, e = p.communicate(timeout=con_carga(60))
+    igual(p.returncode, 0, e)
+    hasta(lambda: not en_pc("a", "find ~/latidos -newermt '-2 seconds'"), 60, "que a la corte")
+    ultimo, primero = float(en_pc("a", "tail -1 ~/latidos")), float(en_pc("b", "head -1 ~/latidos"))
+    assert ultimo < primero, "corrió en las dos a la vez: %.1f s" % (ultimo - primero)
+
+
+def t_raro_corte_de_luz():
+    """Con una sola PC: la tarea terminó, pero la PC se apagó antes de guardar lo último que escribió."""
+    red = Wifi("b")
+    c = Caso("luz", pcs="b", redes={"b": red})
+    p = c.abrir("correr", "--sin-copiar", "--cpus", "1", "echo v >> ~/veces-luz; echo EMPIEZA; sleep 4; seq 1 2000")
+    hasta(lambda: en_pc("b", "cat ~/veces-luz"), que="arrancar")
+    time.sleep(1)
+    red.cortar()
+    donde = en_pc("b", "dirname $(grep -l veces-luz ~/.enjambre/tareas/*/orden)")
+    hasta(lambda: en_pc("b", "ls %s/fin*" % donde), 30, "que termine sola")
+    en_pc("b", "cd %s && truncate -s 0 salida quien" % donde)
+    vuelve = time.time()
+    red.volver()
+    o, e = p.communicate(timeout=con_carga(80))
+    igual((p.returncode, o.decode().split()), (0, ["EMPIEZA"] * 2 + [str(i) for i in range(1, 2001)]), e.decode())
+    assert "ninguna PC contesta" not in e.decode() and time.time() - vuelve < con_carga(50), "esperó de más: " + e.decode()
+
+
+@llena_el_disco
+def t_raro_disco_lleno_antes_de_arrancar():
+    en_pc("e", "cat /dev/zero > ~/lleno")
+    try:
+        c = Caso("tope", pcs="be", ajustes={"e": "preferencia = 50\n"})
+        t = time.time()
+        cod, o, e = c("correr", "--sin-copiar", "--cpus", "1", "--en", "sim-e", "echo hola")
+        assert cod == 1 and "no le queda lugar en el disco" in e and "reinici" not in e, (cod, o, e)
+        assert time.time() - t < con_carga(20), "tardó %.0f s en decirlo" % (time.time() - t)
+        cod, o, e = c("correr", "--sin-copiar", "--cpus", "1", "hostname")
+        igual((cod, o), (0, "sim-b\n"), e)
+    finally:
+        en_pc("e", "rm ~/lleno")
 
 
 def t_zz_pc_apagada_y_congelada():

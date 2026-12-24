@@ -4,7 +4,8 @@ Tiene que andar solo con la biblioteca estándar y Python 3.8 o más nuevo.
 
   medir   imprime en JSON la CPU, memoria, GPU y tareas de esta PC.
   correr  lee de stdin una línea JSON con la tarea y después un latido cada
-          pocos segundos.
+          pocos segundos: "bytes hora vista", hasta dónde le llegó esto, cuándo, y
+          la última vez que supo de esta PC. O "cortar", o "listo" cuando tiene el fin.
   cortar  lee de stdin una lista JSON de tareas, las corta, espera a que terminen y las borra.
 
 La tarea no depende de la conexión, para aguantar cortes de Wi-Fi: la maneja un
@@ -13,10 +14,16 @@ solo la va mostrando. Si se corta, se vuelve a entrar y sigue desde el mismo byt
 Si nadie da señales por un rato ("corte"), la tarea se termina sola: así nunca
 queda algo corriendo de una PC que se apagó.
 
+Ese rato se cuenta como lo cuenta quien la mandó, que pasada la tolerancia la da por
+perdida y la corre en otra PC. Por eso no alcanza con que llegue un latido: puede venir
+atrasado, o haber llegado sin que del otro lado reciban nada. Vale la "vista" que trae,
+y por la misma razón no arranca nada hasta que confirman que recibieron MAGIA.
+
 Salida de "correr": MAGIA y después tramas de 1 byte de tipo + 4 de largo + datos.
   o = stdout, e = stderr, m = medida (JSON), f = fin (JSON)
-Sale con 3 si la tarea ya no está (la PC se reinició).
+Sale con 3 si la tarea ya no está (la PC se reinició) y con 4 si no arrancó por falta de disco.
 """
+import collections
 import errno
 import json
 import os
@@ -34,26 +41,31 @@ ACTIVOS = os.path.join(BASE, "activos")
 TAREAS = os.path.join(BASE, "tareas")
 RESERVA = 262144            # disco apartado para poder avisar que se llenó
 TOPE = 8 << 30              # lo más que puede ocupar la salida de una tarea
+PAGINA = os.sysconf("SC_PAGE_SIZE")
+LLENO = (errno.ENOSPC, errno.EDQUOT)
 
 
-def reloj():
+def reloj(local=False):
     """No lo mueven los cambios de hora y sí cuenta la suspensión: una notebook que
-    despierta después de un rato corta lo que mientras tanto ya se mandó a otra PC."""
+    despierta después de un rato corta lo que mientras tanto ya se mandó a otra PC.
+    En la PC propia no la cuenta: también se durmió el que manda."""
+    if local:
+        return time.monotonic()
     return time.clock_gettime(getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC))
 
 
 def leer(ruta):
     try:
-        with open(ruta) as f:
+        with open(ruta, errors="replace") as f:     # el nombre de un proceso puede ser cualquier cosa
             return f.read()
     except OSError:
         return ""
 
 
 def inicio_de(pid):
-    """Momento en que arrancó el proceso: distingue un PID reusado."""
-    datos = leer("/proc/%d/stat" % pid)
-    return datos.rsplit(")", 1)[1].split()[19] if ")" in datos else ""
+    """Momento en que arrancó el proceso: distingue un PID reusado. Vacío si ya terminó."""
+    datos = leer("/proc/%d/stat" % pid).rsplit(")", 1)[-1].split()
+    return datos[19] if datos and datos[0] != "Z" else ""
 
 
 def procesos():
@@ -64,25 +76,50 @@ def procesos():
             datos = leer("/proc/%s/stat" % nombre)
             if ")" in datos:
                 c = datos.rsplit(")", 1)[1].split()
-                todos[int(nombre)] = (int(c[1]), int(c[3]), int(c[21]))
+                if c[0] != "Z":
+                    todos[int(nombre)] = (int(c[1]), int(c[3]), int(c[21]))
     return todos
 
 
-def familia(raiz, conocidos=(), sesion=None):
-    """PIDs de la tarea: su sesión, sus descendientes y los que ya le conocíamos."""
-    todos = procesos()
-    hijos = {}
+def familia(carpeta, maneja=None, todos=None):
+    """{pid: rss} de los procesos de una tarea: lo que desciende del que la maneja, que adopta a los
+    que se sueltan. Si él murió, los que heredaron su variable, con sus sesiones y descendientes."""
+    todos, hijos = todos or procesos(), {}
     for pid, (padre, _, _) in todos.items():
         hijos.setdefault(padre, []).append(pid)
-    pila = [raiz] + [p for p, d in todos.items() if d[1] == (sesion or raiz)]
-    pila += [p for p, inicio in conocidos if p in todos and inicio_de(p) == inicio]
+    if maneja:
+        pila = list(hijos.get(maneja, []))
+    else:
+        marca = "/%s/orden\0" % os.path.basename(carpeta)       # ENJAMBRE_ORDEN
+        sesiones = {d[1] for p, d in todos.items() if marca in leer("/proc/%d/environ" % p)}
+        pila = [p for p, d in todos.items() if d[1] in sesiones]
     vistos = set()
     while pila:
         pid = pila.pop()
         if pid not in vistos:
             vistos.add(pid)
             pila += hijos.get(pid, [])
-    return {p: todos[p][2] for p in vistos if p in todos}
+    return {p: todos[p][2] for p in vistos}
+
+
+def adoptar():
+    """Lo que la tarea deje suelto (setsid, un servidor que se va al fondo) pasa a ser hijo de este
+    proceso y no del sistema: así se lo encuentra. Devuelve su PID, o None si acá no se puede."""
+    try:
+        import ctypes
+        prctl = ctypes.CDLL(None).prctl
+        prctl(15, b"enjambre", 0, 0, 0)     # PR_SET_NAME: que un «pkill python3» de la tarea no lo mate
+        return None if prctl(36, 1, 0, 0, 0) else os.getpid()       # PR_SET_CHILD_SUBREAPER
+    except Exception:
+        return None
+
+
+def senal(pids, cual):
+    for pid in pids:
+        try:
+            os.kill(pid, cual)
+        except OSError:
+            pass
 
 
 # ---------------------------------------------------------------- medir
@@ -119,7 +156,7 @@ def placas():
 
 
 def activos():
-    vivos = []
+    vivos, todos = [], None
     try:
         nombres = os.listdir(ACTIVOS)
     except OSError:
@@ -129,9 +166,13 @@ def activos():
         try:
             with open(ruta) as f:
                 d = json.load(f)
+            carpeta = os.path.join(TAREAS, os.path.basename(d["uid"]))
             if inicio_de(d["pid"]) == d["inicio"]:
+                todos = todos or procesos()
+                d["usada"] = sum(familia(carpeta, d["pid"], todos).values()) * PAGINA // 1048576
                 vivos.append(d)
             else:
+                rematar(carpeta)
                 os.unlink(ruta)
         except (OSError, ValueError, KeyError):
             pass
@@ -143,14 +184,15 @@ def medir():
     time.sleep(0.3)
     total2, quieto2 = tiempos_cpu()
     uso = 1 - (quieto2 - quieto) / float(max(1, total2 - total))
-    mem, disponible = memoria()
+    vivos = activos()
+    mem, disponible = memoria()     # justo después de lo que usa cada tarea: las dos cosas se restan
     disco = os.statvfs(os.path.expanduser("~"))
     return {
         "host": os.uname().nodename, "cpus": len(os.sched_getaffinity(0)),
         "uso": round(min(1, max(0, uso)), 3), "carga": os.getloadavg()[0],
         "memoria": mem, "disponible": disponible, "gpus": placas(),
         "disco_libre": disco.f_bavail * disco.f_frsize // 1048576,
-        "python": sys.version.split()[0], "activos": activos(),
+        "python": sys.version.split()[0], "activos": vivos,
         "arranque": leer("/proc/sys/kernel/random/boot_id").strip()}
 
 
@@ -178,7 +220,7 @@ class Salida:
                 try:
                     resto = resto[self.archivo.write(resto):]
                 except OSError as e:
-                    if e.errno not in (errno.ENOSPC, errno.EDQUOT) or not os.path.exists(self.reserva):
+                    if e.errno not in LLENO or not os.path.exists(self.reserva):
                         raise
                     os.unlink(self.reserva)     # con esto entran esta trama y el fin
                     self.motivo = "se llenó el disco de esa PC"
@@ -198,9 +240,12 @@ def escribir(ruta, texto):
     os.rename(propio, ruta)
 
 
-def contacto(carpeta):
-    ahora = reloj()             # en la fecha del archivo: anda también con el disco lleno
-    os.utime(os.path.join(carpeta, "contacto"), (ahora, ahora))
+def contacto(carpeta, visto):
+    """Cuándo supo de esta PC por última vez el que manda. Va en la fecha del archivo: anda también con
+    el disco lleno. Nunca retrocede: puede haber otra conexión con noticias más nuevas."""
+    ruta = os.path.join(carpeta, "contacto")
+    if visto > os.stat(ruta).st_mtime:
+        os.utime(ruta, (visto, visto))
 
 
 def viva(carpeta):
@@ -210,84 +255,107 @@ def viva(carpeta):
 
 
 def rematar(carpeta):
-    """Murió el que la manejaba: que no quede corriendo suelta."""
-    datos = leer(os.path.join(carpeta, "hijo")).split()
-    if len(datos) == 2:
-        for pid in familia(-1, {(int(datos[0]), datos[1])}, int(datos[0])):
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except OSError:
-                pass
+    """Murió el que la manejaba, o borraron su carpeta: que no quede nada corriendo suelto."""
+    fin = time.monotonic() + 3
+    while time.monotonic() < fin:
+        quedan = familia(carpeta)
+        if not quedan:
+            return
+        senal(quedan, signal.SIGKILL)
+        time.sleep(0.05)
+
+
+def marca_fin(carpeta, largo):
+    """Lleva el largo de la salida: tras un corte de luz puede quedar la marca y no el final de la salida."""
+    return os.path.join(carpeta, "fin-%d" % largo)
 
 
 def correr():
     """La parte conectada: lanza la tarea si es nueva y muestra lo que va dejando."""
     entrada, tubo = sys.stdin.buffer, sys.stdout.buffer
     tarea = json.loads(entrada.readline())
-    carpeta = os.path.join(TAREAS, tarea["uid"])
+    carpeta, local = os.path.join(TAREAS, tarea["uid"]), tarea.get("local")
+    ruta = os.path.join(carpeta, "salida")
     os.makedirs(TAREAS, exist_ok=True)
     os.chmod(BASE, 0o700)           # hay copias de proyectos y salidas de comandos
     if tarea.get("nueva"):
         barrer()
-        try:
-            os.mkdir(carpeta, 0o700)
-        except FileExistsError:
-            pass                    # se cortó justo después de lanzarla: ya está
-        else:
-            for nombre in ("contacto", "salida"):
-                open(os.path.join(carpeta, nombre), "ab").close()
-            contacto(carpeta)
-            soltar(tarea, carpeta)
-    estado = {"termina": False}
+        os.makedirs(carpeta, 0o700, exist_ok=True)
+    estado = {"termina": False, "visto": None}
+    enviado, total = collections.deque(), [0]       # (desde qué byte, cuándo se mandó)
+
+    def mandar(datos):
+        enviado.append((total[0], reloj(local)))
+        total[0] += len(datos)
+        tubo.write(datos)
+        tubo.flush()
 
     def pedidos():
-        while True:
-            linea = entrada.readline()
-            if not linea:
-                if tarea.get("local"):      # sin red en el medio, esto es que se fue
-                    open(os.path.join(carpeta, "cortar"), "w").close()
-                estado["termina"] = True
-                return
+        desfase = float("-inf")         # entre su reloj y este, de menos: es lo que hace falta
+        while not estado["termina"]:
+            linea = entrada.readline().split()
             try:
-                contacto(carpeta)
-                if linea.strip() == b"cortar":
+                if len(linea) == 3 and linea[0] != b"0":
+                    n, cuando, vista = int(linea[0]), float(linea[1]), float(linea[2])
+                    while len(enviado) > 1 and enviado[1][0] < n:
+                        enviado.popleft()
+                    # Lo recibió después de mandado. Baja de a poco porque los relojes no andan parejos.
+                    desfase = max(desfase - 0.003, enviado[0][1] - cuando)
+                    estado["visto"] = vista + desfase
+                    contacto(carpeta, estado["visto"])
+                elif linea == [b"cortar"] or not linea and local:   # sin red en el medio, el final es que se fue
                     open(os.path.join(carpeta, "cortar"), "w").close()
             except OSError:
                 pass
-            if linea.strip() == b"listo":
-                shutil.rmtree(carpeta, ignore_errors=True)
-                estado["termina"] = True
-                return
+            if not linea or linea == [b"listo"]:
+                estado["termina"] = linea or True
 
+    if tarea.get("nueva") or os.path.exists(ruta):
+        mandar(MAGIA)
+        threading.Thread(target=pedidos, daemon=True).start()
+    if tarea.get("nueva"):
+        limite = time.monotonic() + tarea.get("corte", 75)
+        while estado["visto"] is None and not estado["termina"] and time.monotonic() < limite:
+            time.sleep(0.01)
+        if estado["visto"] is None or estado["termina"]:
+            return 0
+        try:
+            open(ruta, "xb").close()    # una sola conexión la lanza, y ninguna si ya terminó y se borró
+        except FileExistsError:
+            pass
+        else:
+            open(os.path.join(carpeta, "contacto"), "w").close()
+            os.utime(os.path.join(carpeta, "contacto"), (estado["visto"],) * 2)
+            soltar(tarea, carpeta)
+    limite = time.monotonic() + 10
     try:
-        archivo = open(os.path.join(carpeta, "salida"), "rb")
-        contacto(carpeta)
+        archivo = open(ruta, "rb")
     except OSError:
+        rematar(carpeta)
         return 3
     archivo.seek(tarea.get("desde", 0))
-    threading.Thread(target=pedidos, daemon=True).start()
-    limite = time.monotonic() + 3
+    lleno = os.path.join(carpeta, "lleno")
     try:
-        tubo.write(MAGIA)
-        tubo.flush()
         while not estado["termina"]:
             datos = archivo.read(65536)
             if datos:
-                tubo.write(datos)
-                tubo.flush()
+                mandar(datos)
                 continue
             vivo = viva(carpeta)
             if vivo is None:
-                vivo = time.monotonic() < limite        # todavía está arrancando
-            if not vivo and not os.path.exists(os.path.join(carpeta, "fin")):
+                vivo = time.monotonic() < limite and not os.path.exists(lleno)      # todavía está arrancando
+            if not vivo and not os.path.exists(marca_fin(carpeta, os.fstat(archivo.fileno()).st_size)):
                 if archivo.read(1) == b"":
                     rematar(carpeta)
+                    codigo = 4 if os.path.exists(lleno) else 3
                     shutil.rmtree(carpeta, ignore_errors=True)
-                    return 3
+                    return codigo
                 archivo.seek(-1, 1)
             time.sleep(0.05)
     except (OSError, ValueError):
         pass
+    if estado["termina"] == [b"listo"]:
+        shutil.rmtree(carpeta, ignore_errors=True)
     return 0
 
 
@@ -297,6 +365,7 @@ def barrer():
         ruta = os.path.join(TAREAS, nombre)
         try:
             if time.time() - os.path.getmtime(ruta) > 86400 and not viva(ruta):
+                rematar(ruta)
                 shutil.rmtree(ruta, ignore_errors=True)
         except OSError:
             pass
@@ -315,11 +384,15 @@ def soltar(tarea, carpeta):
         nada = os.open(os.devnull, os.O_RDWR)
         for fd in (0, 1, 2):
             os.dup2(nada, fd)
+        signal.signal(signal.SIGHUP, signal.SIG_DFL)    # si nace ignorada, la tarea no la puede usar
         escribir(os.path.join(carpeta, "quien"), "%d %s" % (os.getpid(), inicio_de(os.getpid())))
         manejar(tarea, carpeta)
-        open(os.path.join(carpeta, "fin"), "w").close()     # solo si llegó a escribir su final
-    except BaseException:
+        # Solo si llegó a escribir su final.
+        open(marca_fin(carpeta, os.path.getsize(os.path.join(carpeta, "salida"))), "w").close()
+    except BaseException as e:
         rematar(carpeta)
+        if isinstance(e, OSError) and e.errno in LLENO:
+            open(os.path.join(carpeta, "lleno"), "w").close()
     finally:
         os._exit(0)
 
@@ -335,19 +408,27 @@ def cortar(uids):
         time.sleep(0.1)
     siguen = [c for c in carpetas if viva(c)]
     for c in set(carpetas) - set(siguen):
+        rematar(c)
         shutil.rmtree(c, ignore_errors=True)
     print(len(siguen))
 
 
 def manejar(tarea, donde):
-    salida = Salida(donde)
-    estado = {"motivo": None}
+    salida, inicio = Salida(donde), time.monotonic()
+    limite, maximo, yo = tarea.get("limite") or 0, tarea.get("corte", 75), adoptar()
 
     def sin_contacto():
         try:
-            return reloj() - os.stat(os.path.join(donde, "contacto")).st_mtime
+            return reloj(tarea.get("local")) - os.stat(os.path.join(donde, "contacto")).st_mtime
         except OSError:
-            return 0
+            return float("inf")         # borraron su carpeta: ya nadie la puede ver ni cortar
+
+    def por_que_parar():
+        if os.path.exists(os.path.join(donde, "cortar")):
+            return "cancelada"
+        if limite and time.monotonic() - inicio > limite:
+            return "tiempo"
+        return salida.motivo or ("sin contacto" if sin_contacto() > maximo else None)
 
     carpeta = os.path.join(os.path.expanduser("~"), tarea["dir"])
     entorno = dict(os.environ)
@@ -372,24 +453,17 @@ def manejar(tarea, donde):
     # nice: el escritorio de quien usa la PC va primero. oom_score_adj: si falta
     # memoria, el kernel mata esta tarea y no el escritorio.
     arranque = 'echo 500 > /proc/self/oom_score_adj 2>/dev/null; n=$1; shift; exec nice -n "$n" bash "$@"'
-    inicio = time.monotonic()
-    try:
-        p = subprocess.Popen(
-            ["bash", "-c", arranque, "enjambre", str(tarea.get("nice", 10)), *bash],
-            cwd=carpeta, env=entorno, stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
-    except OSError as e:
-        salida.json(b"f", {"codigo": 127, "motivo": "no arrancó: %s" % e, "pico": 0, "segundos": 0})
-        return
-    escribir(os.path.join(donde, "hijo"), "%d %s" % (p.pid, inicio_de(p.pid)))
+    # Antes de lanzarla, así no queda corriendo si no hay lugar ni para esto.
     os.makedirs(ACTIVOS, exist_ok=True)
     ficha = os.path.join(ACTIVOS, "%s.json" % tarea["uid"])
-    with open(ficha + ".tmp", "w") as f:
-        json.dump({"uid": tarea["uid"], "pid": os.getpid(), "inicio": inicio_de(os.getpid()),
-                   "cpus": tarea.get("cpus", 1), "memoria": tarea.get("memoria", 0),
-                   "gpu": bool(tarea.get("gpu")), "desde": time.time(),
-                   "quien": tarea.get("quien", ""), "nombre": tarea.get("nombre", "")}, f)
-    os.rename(ficha + ".tmp", ficha)
+    escribir(ficha, json.dumps({
+        "uid": tarea["uid"], "pid": os.getpid(), "inicio": inicio_de(os.getpid()), "cpus": tarea.get("cpus", 1),
+        "memoria": tarea.get("memoria", 0), "gpu": bool(tarea.get("gpu")), "desde": time.time(),
+        "quien": tarea.get("quien", ""), "nombre": tarea.get("nombre", "")}))
+
+    def terminar(codigo, motivo, pico=0):
+        salida.json(b"f", {"codigo": codigo, "motivo": motivo, "pico": pico,
+                           "segundos": round(time.monotonic() - inicio, 2)})
 
     def pasar(tubo, tipo):
         while True:
@@ -398,65 +472,68 @@ def manejar(tarea, donde):
                 return
             salida.trama(tipo, datos)
 
-    lectores = [threading.Thread(target=pasar, args=a, daemon=True)
-                for a in ((p.stdout, b"o"), (p.stderr, b"e"))]
-    for hilo in lectores:
-        hilo.start()
+    def juntar():
+        """Los adoptados que ya terminaron. El código de `p` lo pide p.poll()."""
+        try:
+            while True:
+                r = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                if not r or r.si_pid == p.pid:
+                    return
+                os.waitpid(r.si_pid, 0)
+        except ChildProcessError:
+            pass
 
-    pagina = os.sysconf("SC_PAGE_SIZE")
-    conocidos, pico, proxima, revisado = set(), 0, 0, 0
-
-    def matar():
-        for senal, espera in ((signal.SIGTERM, 5), (signal.SIGKILL, 2)):
-            fin = time.monotonic() + espera
-            for pid in familia(p.pid, conocidos):
-                try:
-                    os.kill(pid, senal)
-                except OSError:
-                    pass
+    def matar(ya):
+        for cual, espera in ((signal.SIGTERM, 5), (signal.SIGKILL, 2))[ya:]:
+            fin, avisados = time.monotonic() + espera, False
             while time.monotonic() < fin:
                 p.poll()
-                if not familia(p.pid, conocidos):
+                quedan = familia(donde, yo)
+                if not quedan:
                     return
+                if not avisados or cual == signal.SIGKILL:
+                    senal(quedan, cual)
+                    avisados = True
                 time.sleep(0.1)
 
-    limite, maximo = tarea.get("limite") or 0, tarea.get("corte", 75)
     try:
+        motivo, pico, proxima = por_que_parar(), 0, 0
+        if motivo:                      # la cancelaron antes de que arrancara
+            terminar(130, motivo)
+            return
+        try:
+            p = subprocess.Popen(
+                ["bash", "-c", arranque, "enjambre", str(tarea.get("nice", 10)), *bash],
+                cwd=carpeta, env=entorno, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        except OSError as e:
+            terminar(127, "no arrancó: %s" % e)
+            return
+        lectores = [threading.Thread(target=pasar, args=a, daemon=True)
+                    for a in ((p.stdout, b"o"), (p.stderr, b"e"))]
+        for hilo in lectores:
+            hilo.start()
         while p.poll() is None:
-            ahora = time.monotonic()
-            if os.path.exists(os.path.join(donde, "cortar")):
-                estado["motivo"] = "cancelada"
-            elif limite and ahora - inicio > limite:
-                estado["motivo"] = "tiempo"
-            elif salida.motivo:
-                estado["motivo"] = salida.motivo
-            elif ahora - revisado > 1:
-                revisado = ahora
-                if sin_contacto() > maximo:
-                    estado["motivo"] = "sin contacto"
-            if estado["motivo"]:
+            motivo = por_que_parar()
+            if motivo:
                 break
-            if ahora >= proxima:
-                proxima = ahora + 2
-                grupo = familia(p.pid, conocidos)
-                conocidos = {(q, inicio_de(q)) for q in grupo}
-                usada = sum(grupo.values()) * pagina // 1048576
+            if time.monotonic() >= proxima:
+                proxima = time.monotonic() + 2
+                juntar()
+                usada = sum(familia(donde, yo).values()) * PAGINA // 1048576
                 pico = max(pico, usada)
                 salida.json(b"m", {"usada": usada, "pico": pico})
             time.sleep(0.05)
         for hilo in lectores:           # lo último que haya escrito
-            hilo.join(1 if not estado["motivo"] else 0)
-        matar()                         # también lo que dejó corriendo de fondo
+            hilo.join(1 if not motivo else 0)
+        # También lo que dejó corriendo de fondo. Sin miramientos si despertó tarde: ya corre en otra.
+        matar(sin_contacto() > maximo + 5)
         for hilo in lectores:
             hilo.join(2)
-        estado["motivo"] = estado["motivo"] or salida.motivo
-        codigo = p.wait()
+        motivo, codigo = motivo or salida.motivo, p.wait()
         if salida.motivo:
             codigo = codigo or 1        # salió bien, pero su salida está incompleta
-        if codigo < 0:
-            codigo = 128 - codigo
-        salida.json(b"f", {"codigo": codigo, "motivo": estado["motivo"], "pico": pico,
-                           "segundos": round(time.monotonic() - inicio, 2)})
+        terminar(128 - codigo if codigo < 0 else codigo, motivo, pico)
     finally:
         try:
             os.unlink(ficha)
