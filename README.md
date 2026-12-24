@@ -90,6 +90,35 @@ enjambre cola
 enjambre ver 12 -f
 ```
 
+## Un modelo de IA en tus PCs
+
+```bash
+enjambre ia                                # qué modelos hay y en qué PC está cada uno
+enjambre ia qwen2.5-coder                  # uno que ya bajaste con Ollama
+enjambre ia ~/modelos/modelo.gguf          # uno de esta PC: lo copia una sola vez a cada una
+enjambre ia notebook:/datos/modelo.gguf    # uno que está en otra: corre solo ahí
+```
+
+Abre un chat en `http://localhost:8378` y una API como la de OpenAI en `http://localhost:8378/v1`, sin clave. Ctrl-C lo
+apaga en todas.
+
+Cada PC corre el modelo entero y los pedidos se reparten: van a la que terminaría antes, y una conversación vuelve a la
+misma. **No acelera una sola conversación.** Sirve para tener varias a la vez, procesar muchos textos o sacar la IA de la PC
+que estás usando.
+
+- **El programa es [llama.cpp](https://github.com/ggml-org/llama.cpp).** Se baja una vez (29 MB, siempre la misma versión, y se
+  comprueba que no haya cambiado) y se copia a `~/.enjambre/ia`. Usa la placa si hay, y si no, el procesador. Pide Ubuntu
+  22.04 o más nuevo.
+- **De Ollama solo lee los archivos.** No usa su servicio ni escribe en sus carpetas. Corre en las PCs que ya tienen el
+  modelo; para copiarlo a otra, nombralas a todas: `--en notebook,torre`.
+- **Si se corta una PC**, lo que no empezó a contestar va a otra. Si iba por la mitad, el programa que preguntó recibe un
+  error y hay que preguntar de nuevo.
+- **No abre puertos en las otras PCs**, y en esta solo entra tu usuario.
+- `--cpus`, `--memoria` y `--puerto` cambian lo que usa. Lo que va después de `--` es para llama-server: `-- -c 32768`.
+- `enjambre limpiar --ia` borra de las otras PCs el programa y los modelos que copió.
+
+Usá modelos de origen conocido: un `.gguf` preparado con malicia puede aprovechar una falla del programa que lo abre.
+
 ## Si se corta el Wi-Fi
 
 ![La conexión se corta en medio de una tarea y la salida sigue sin perder nada](docs/wifi.png)
@@ -115,11 +144,12 @@ quedó sola corta lo suyo, así nunca corre en las dos a la vez.
 | `enjambre tests` | Parte los tests y los reparte |
 | `enjambre partir "… {}"` | Una parte por valor: `--valores`, `--archivos`, `--lista`, `--rango` o `--partes` |
 | `enjambre blender x.blend --cuadros 1-250` | Reparte un render |
+| `enjambre ia MODELO` | Prende un modelo de IA en las PCs, con chat y API |
 | `enjambre encolar "…"` | Lo deja en la cola y vuelve |
 | `enjambre cola`, `ver N`, `cancelar N` | La cola |
 | `enjambre estado`, `enjambre panel` | Cómo está cada PC |
 | `enjambre pc lista`, `agregar`, `probar`, `pausar`, `activar`, `quitar` | Las PCs |
-| `enjambre limpiar` | Borra las tareas viejas. Con `--copias`, también la copia de este proyecto en las otras PCs |
+| `enjambre limpiar` | Borra las tareas viejas. Con `--copias`, también la copia de este proyecto en las otras PCs. Con `--ia`, lo que copió `enjambre ia` |
 
 Opciones de las tareas:
 
@@ -179,6 +209,8 @@ Por PC, en `~/.config/enjambre/config.ini`:
 - Los contenedores de Docker que deje prendidos una tarea no se apagan solos.
 - `correr`, `tests` y `partir` ejecutan código del proyecto: no los uses en un repo en el que no confíes.
 - Para algo de pocos segundos, copiar puede tardar más que correrlo.
+- `enjambre ia`: el modelo tiene que entrar entero en una PC. Una que estaba apagada al empezar no se suma después, y los
+  que vienen en varios archivos no se copian.
 
 ## Problemas comunes
 
@@ -188,13 +220,14 @@ Por PC, en `~/.config/enjambre/config.ini`:
 | No encuentra un programa que en esa PC está | Lo carga tu `.bashrc`, que por SSH no se lee entero. Cargalo con `antes`. Con nvm no hace falta |
 | Algo falla allá y acá no | Suele ser un `.env` que no se copió. `incluir = .env` |
 | «Imprime algo al entrar por SSH» | Sacá el `echo` del `~/.bashrc` de esa PC |
+| `enjambre ia` va lento en una PC con placa | A esa PC le falta Vulkan: `sudo apt install libvulkan1`, y el driver de la placa |
 | Quedaron archivos de root en la copia | Los dejó un contenedor. El mensaje dice qué borrar |
 
 ## Probar
 
 ```bash
 python3 -m unittest tests/test_reparto.py    # rápidas
-python3 tests/simular.py                     # 5 PCs y un Wi-Fi con cortes, simulados con Docker: 2 minutos
+python3 tests/simular.py                     # 7 PCs y un Wi-Fi con cortes, simulados con Docker: 3 minutos
 python3 tests/caos.py 200                    # 200 segundos de cortes y PCs congeladas al azar
 ```
 

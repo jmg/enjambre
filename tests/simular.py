@@ -1,24 +1,30 @@
 #!/usr/bin/env python3
-"""Prueba de punta a punta con 5 PCs simuladas (contenedores con SSH de verdad),
+"""Prueba de punta a punta con 7 PCs simuladas (contenedores con SSH de verdad),
 conectadas por un Wi-Fi simulado: demoras, señal que se va y conexiones que se cortan.
 
 Usa la red común de Docker, sin crear ninguna. Uso: python3 tests/simular.py [filtro]
 """
 import asyncio
 import hashlib
+import http.client
+import io
+import json
 import os
 import random
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
 import traceback
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 
 RAIZ = Path(__file__).resolve().parents[1]
@@ -26,7 +32,7 @@ TMP = Path(tempfile.mkdtemp(prefix="enjambre-sim-"))
 MARCA = "enjsim%d" % os.getpid()
 HILOS = os.cpu_count() or 4
 
-PCS = "abcde"        # la e casi no tiene disco
+PCS = "abcdefg"      # la e casi no tiene disco; f y g son para la IA
 IPS = {}
 LAZO = asyncio.new_event_loop()
 
@@ -128,7 +134,7 @@ def levantar():
                         "mkdir -p ~/.ssh; cat > ~/.ssh/authorized_keys"],
                        input=(TMP / "clave.pub").read_bytes(), check=True)
         return sh("docker", "inspect", "-f", "{{.NetworkSettings.Networks.bridge.IPAddress}}", nombre)
-    with ThreadPoolExecutor(5) as g:
+    with ThreadPoolExecutor(len(PCS)) as g:
         for pc, ip in zip(PCS, g.map(una, enumerate(PCS))):
             IPS[pc] = ip
     threading.Thread(target=LAZO.run_forever, daemon=True).start()
@@ -162,6 +168,7 @@ class Caso:
             configurar(self.dir / "ssh", redes)
         elif ssh_extra:
             (self.dir / "ssh").write_text(ssh_extra + (TMP / "ssh").read_text())
+        self.programa = RAIZ / "bin/enjambre"
         self.env = {**os.environ, "ENJAMBRE_CONFIG": str(cfg), "ENJAMBRE_DATOS": str(self.dir / "datos")}
         for ruta, texto in (archivos or {}).items():
             self.escribir(ruta, texto)
@@ -172,7 +179,7 @@ class Caso:
         f.write_text(texto)
 
     def abrir(self, *args):
-        return subprocess.Popen([str(RAIZ / "bin/enjambre"), *args], cwd=self.p, env=self.env,
+        return subprocess.Popen([str(self.programa), *args], cwd=self.p, env=self.env,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
     def __call__(self, *args, limite=100):
@@ -875,6 +882,371 @@ def t_seguro_pc_que_contesta_mal():
         igual((cod, o), (0, "sim-b\n"), e)
 
 
+LLAMA_FALSO = r'''#!/usr/bin/env python3
+"""Un llama-server de mentira: tarda en estar listo, y contesta de a tramos diciendo en qué PC corre."""
+import json, os, select, socket, socketserver, sys, time
+from http.server import BaseHTTPRequestHandler
+
+def dato(nombre):
+    return sys.argv[sys.argv.index(nombre) + 1]
+
+NACE, PC, NOTAS = time.time(), socket.gethostname(), os.path.expanduser("~/ia-" + dato("--alias"))
+assert open(dato("-m"), "rb").read(4) == b"GGUF"
+
+def anotar(que):
+    with open(NOTAS, "a") as f:
+        f.write("%s %d\n" % (que, os.getpid()))
+
+class Pedido(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def dar(self, codigo, d):
+        d = json.dumps(d).encode()
+        self.send_response(codigo)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Content-Length", str(len(d)))
+        self.end_headers()
+        self.wfile.write(d)
+
+    def do_GET(self):
+        if self.path == "/health":
+            return self.dar(200 if time.time() - NACE > 1.5 and "nunca" not in NOTAS else 503, {})
+        self.dar(200, {"total_slots": 2, "pc": PC})
+
+    def do_POST(self):
+        d = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/completion":
+            return self.dar(200, {"timings": {"predicted_per_second": 50}})
+        anotar("pedido")
+        fin = time.time() + d.get("piensa", 0)
+        while time.time() < fin:
+            if select.select([self.connection], [], [], .1)[0] and not self.connection.recv(1, socket.MSG_PEEK):
+                return anotar("se-fue")
+        if not d.get("stream"):
+            return self.dar(200, {"pc": PC, "pid": os.getpid()})
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        for i in list(range(d["stream"])) + ["[DONE]"]:
+            x = b"data: %s %s\n\n" % (str(i).encode(), PC.encode())
+            self.wfile.write(b"%x\r\n%s\r\n" % (len(x), x))
+            time.sleep(.1)
+        self.wfile.write(b"0\r\n\r\n")
+
+    def log_message(self, *_):
+        pass
+
+class Servidor(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+anotar("arranca")
+Servidor(dato("--host"), Pedido).serve_forever()
+'''
+TURNO_IA = threading.Semaphore(4)       # cada caso ocupa un hilo de los 4 de f y de g
+
+
+def empaquetar_llama():
+    """El programa falso viaja como el de verdad: bajado, con su suma, en un .tar.gz."""
+    with tarfile.open(TMP / "llama.tar.gz", "w:gz") as t:
+        ficha = tarfile.TarInfo("llama-b13368/llama-server")
+        ficha.size, ficha.mode = len(LLAMA_FALSO.encode()), 0o755
+        t.addfile(ficha, io.BytesIO(LLAMA_FALSO.encode()))
+    (TMP / "enjambre-ia").write_text(
+        "#!/usr/bin/env python3\nimport os, sys\nsys.dont_write_bytecode = True\nsys.path.insert(0, %r)\n"
+        "from enjambre import cli, ia\nia.URL = os.environ.get('LLAMA', 'file://%s')\nia.SUMA = %r\nsys.exit(cli.main())\n"
+        % (str(RAIZ), TMP / "llama.tar.gz", hashlib.sha256((TMP / "llama.tar.gz").read_bytes()).hexdigest()))
+    (TMP / "enjambre-ia").chmod(0o755)
+
+
+class CasoIA(Caso):
+    """Con HOME propio: lo de esta PC también es simulado."""
+
+    def __init__(self, nombre, **k):
+        super().__init__("ia-" + nombre, **{"pcs": "fg", **k})
+        self.programa, self.prendido, self.nombre = TMP / "enjambre-ia", None, nombre
+        self.env["HOME"] = str(self.dir / "casa")
+        (self.dir / "casa").mkdir()
+        self.modelo = self.dir / (nombre + ".gguf")
+        self.modelo.write_bytes(b"GGUF" + os.urandom(3000))
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.puerto = s.getsockname()[1]
+
+    def prender(self, *args, listas=None):
+        with open(self.dir / "dicho", "wb") as f:
+            self.prendido = subprocess.Popen([str(self.programa), "ia", *(args or [str(self.modelo)]), "--puerto", str(self.puerto),
+                                              "--cpus", "1", "--memoria", "100M"], cwd=self.p, env=self.env,
+                                             stdin=subprocess.DEVNULL, stdout=f, stderr=f)
+        for pc in listas or []:
+            hasta(lambda: "%s: listo" % pc in self.dicho() or self.prendido.poll() is not None, que="prender %s: " % pc)
+            assert "%s: listo" % pc in self.dicho(), self.dicho()
+
+    def dicho(self):
+        return (self.dir / "dicho").read_text()
+
+    def pedir(self, dato=None, camino="/v1/chat/completions", **cabeceras):
+        """(código, texto, respuesta)"""
+        h = http.client.HTTPConnection("127.0.0.1", self.puerto, timeout=60)
+        h.request("GET" if dato is None else "POST", camino, None if dato is None else json.dumps(dato), cabeceras)
+        r = h.getresponse()
+        return r.status, r.read().decode(), r
+
+    def notas(self, pc, que=""):
+        return [x for x in en_pc(pc, "cat ~/ia-" + self.nombre).splitlines() if x.startswith(que)]
+
+    def quedan(self):
+        """Procesos de este caso, allá y acá."""
+        return [en_pc(pc, "pgrep -af 'llama-server.*%s'" % self.nombre) for pc in "fg"] + [
+            subprocess.run(["pgrep", "-af", str(self.dir)], stdout=subprocess.PIPE, text=True).stdout]
+
+
+@contextmanager
+def ia(nombre, **k):
+    with TURNO_IA:
+        c = CasoIA(nombre, **k)
+        try:
+            yield c
+        except AssertionError as e:
+            raise AssertionError("%s\n%s" % (e, c.dicho() if c.prendido else ""))
+        finally:
+            if c.prendido and c.prendido.poll() is None:
+                c.prendido.send_signal(signal.SIGINT)
+                try:
+                    c.prendido.wait(20)
+                except subprocess.TimeoutExpired:
+                    c.prendido.kill()
+
+
+def charla(texto, **mas):
+    return {"messages": [{"role": "user", "content": texto}], **mas}
+
+
+def t_ia_reparte():
+    with ia("reparte") as c:
+        c.prender(listas=["sim-f", "sim-g"])
+        assert "http://localhost:%d/v1" % c.puerto in c.dicho()
+        with ThreadPoolExecutor(6) as g:
+            todas = list(g.map(lambda i: c.pedir(charla("n%d" % i, piensa=1)), range(6)))
+        igual([x[0] for x in todas], [200] * 6)
+        igual(sorted(json.loads(x[1])["pc"] for x in todas), ["sim-f"] * 3 + ["sim-g"] * 3)
+        igual(len({c.pedir(charla("la misma"))[2].getheader("X-Enjambre-PC") for _ in range(4)}), 1, "cambió de PC a mitad de una charla")
+        cod, texto, r = c.pedir(charla("de a tramos", stream=5))
+        igual((cod, texto.count("data: "), "[DONE]" in texto), (200, 6, True), texto)
+        cola = c("cola")[1]
+        assert cola.count("ia reparte") == 2 and "corriendo" in cola, cola
+        igual(en_pc("f", "cat /proc/net/tcp /proc/net/tcp6 | awk '$4 == \"0A\" {print $2}' | sed 's/.*://' | sort -u"), "0016", "abrió un puerto")
+        igual(en_pc("f", "stat -c %a ~/.enjambre/ia/*.sock | sort -u"), "700")
+        assert "copio el modelo" in c.dicho()
+        c.prendido.send_signal(signal.SIGINT)
+        igual(c.prendido.wait(20), 0)
+        c.prender(listas=["sim-f", "sim-g"])
+        assert "copi" not in c.dicho(), "copió el modelo de nuevo"
+
+
+def t_ia_de_a_tramos_y_cliente_que_se_va():
+    with ia("tramos") as c:
+        c.prender(listas=["sim-f", "sim-g"])
+        h = http.client.HTTPConnection("127.0.0.1", c.puerto, timeout=60)
+        h.request("POST", "/v1/chat/completions", json.dumps(charla("x", stream=20)))
+        r = h.getresponse()
+        primero = r.read1()
+        assert b"data: 0" in primero and b"[DONE]" not in primero, primero
+        igual((primero + r.read()).count(b"data: "), 21)
+        h.request("POST", "/v1/chat/completions", json.dumps(charla("y", piensa=30)))
+        hasta(lambda: len(c.notas("f", "pedido") + c.notas("g", "pedido")) == 2, que="que llegue")
+        h.close()
+        hasta(lambda: c.notas("f", "se-fue") + c.notas("g", "se-fue"), 10, "que allá se enteren de que no hay nadie")
+
+
+def t_ia_corte_antes_de_contestar():
+    redes = {pc: Wifi(pc) for pc in "fg"}
+    with ia("antes", redes=redes) as c:
+        c.prender(listas=["sim-f", "sim-g"])
+        with ThreadPoolExecutor(1) as g:
+            r = g.submit(c.pedir, charla("x", piensa=6))
+            tocada = hasta(lambda: [pc for pc in "fg" if c.notas(pc, "pedido")], que="que llegue")[0]
+            redes[tocada].cortar()
+            cod, texto, _ = r.result()
+        igual((cod, json.loads(texto)["pc"]), (200, "sim-g" if tocada == "f" else "sim-f"))
+
+
+def t_ia_corte_a_mitad():
+    """Lo peor sería una respuesta incompleta que parezca entera."""
+    red = Wifi("f")
+    with ia("mitad", pcs="f", redes={"f": red}) as c:
+        c.prender(listas=["sim-f"])
+        h = http.client.HTTPConnection("127.0.0.1", c.puerto, timeout=60)
+        h.request("POST", "/v1/chat/completions", json.dumps(charla("x", stream=300)))
+        r, texto = h.getresponse(), b""
+        while b"data: 5" not in texto:
+            texto += r.read1()
+        red.cortar()
+        try:
+            while True:
+                tramo = r.read1()
+                assert tramo, "terminó como si estuviera entera"
+                texto += tramo
+        except http.client.IncompleteRead:
+            pass
+        assert b"[DONE]" not in texto and b'"error"' in texto and "Se perdió sim-f" in json.loads(
+            texto.rsplit(b"data: ", 1)[1])["error"]["message"], texto[-300:]
+
+
+def t_ia_vuelve_sin_recargar():
+    red = Wifi("f")
+    with ia("vuelve", pcs="f", redes={"f": red}) as c:
+        c.prender(listas=["sim-f"])
+        antes = json.loads(c.pedir(charla("x"))[1])["pid"]
+        red.cortar()
+        with ThreadPoolExecutor(1) as g:
+            r = g.submit(c.pedir, charla("durante el corte"))
+            time.sleep(5)
+            assert not r.done(), r.result()
+            red.volver()
+            cod, texto, _ = r.result()
+        igual((cod, json.loads(texto)["pid"], len(c.notas("f", "arranca"))), (200, antes, 1))
+
+
+def t_ia_ninguna_lista():
+    with ia("nunca", pcs="f", tolerancia=10) as c:
+        c.prender()
+        hasta(lambda: c.notas("f", "arranca"), que="arrancar")
+        cod, texto, _ = c.pedir(charla("x"))
+        assert cod == 503 and "Ninguna PC" in json.loads(texto)["error"]["message"], (cod, texto)
+
+
+def t_ia_no_queda_nada_prendido():
+    with ia("queda", tolerancia=12) as c:
+        c.prender(listas=["sim-f", "sim-g"])
+        c.prendido.send_signal(signal.SIGINT)
+        igual(c.prendido.wait(20), 0)
+        igual(c.quedan(), ["", "", ""], "con Ctrl-C")
+        c.prender(listas=["sim-f", "sim-g"])
+        assert all(c.quedan()), c.quedan()
+        c.prendido.kill()
+        hasta(lambda: not any(c.quedan()), 30, "que se apague todo con kill -9")
+
+
+def t_ia_en_esta_pc():
+    with ia("aca", pcs="", local=True) as c:
+        c.prender(listas=["aca"])
+        igual(c.pedir(charla("x"))[2].getheader("X-Enjambre-PC"), "aca")
+        c.prendido.kill()
+        hasta(lambda: not c.quedan()[2], 20, "que se apague")
+
+
+AJENO = """import socket, sys, time
+def pedir(puerto, desde=0):
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", desde))
+    s.connect(("127.0.0.1", puerto))
+    s.sendall(b"GET /v1/models HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n")
+    return s, s.recv(1000).split()[1].decode()
+print(pedir(int(sys.argv[1]))[1])
+# Una conexión recién cerrada desde el mismo puerto figura como de root.
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", 0)); s.connect(("127.0.0.1", int(sys.argv[2])))
+desde = s.getsockname()[1]; s.shutdown(socket.SHUT_WR); s.recv(1); s.close(); time.sleep(.2)
+print(pedir(int(sys.argv[1]), desde)[1])"""
+
+
+def t_ia_quien_entra():
+    with ia("entra", pcs="f") as c:
+        c.prender(listas=["sim-f"])
+        aca = "localhost:%d" % c.puerto
+        for cabeceras, espera in (({}, 200), ({"Origin": "http://" + aca}, 200), ({"Origin": "https://pagina.example"}, 403),
+                                  ({"Origin": "null"}, 403), ({"Host": "pagina.example"}, 403), ({"Host": aca}, 200)):
+            for dato in (None, charla("x")):
+                cod, texto, r = c.pedir(dato, **cabeceras)
+                igual(cod, espera, "%s %s" % (cabeceras, texto))
+                igual([k for k in r.headers if k.lower().startswith("access-control")], [])
+        igual(len(c.notas("f", "pedido")), 3, "llegó algo de una página ajena")
+
+        with socket.socket() as otro:
+            otro.bind(("127.0.0.1", 0))
+            otro.listen()
+            threading.Thread(target=lambda: [x.recv(1) or x.close() for x in iter(lambda: otro.accept()[0], None)], daemon=True).start()
+            o = sh("docker", "run", "--rm", "--name", MARCA + "-ajeno", "--network", "host", "-u", "54321", "enjambre-pc",
+                   "python3", "-c", AJENO, str(c.puerto), str(otro.getsockname()[1]))
+        igual(o.split(), ["403", "403"], "entró otro usuario")
+
+
+def t_ia_modelo_que_ya_esta_alla():
+    with ia("alla") as c:
+        c.modelo.unlink()
+        en_pc("f", "head -c 5000 /dev/urandom | cat <(printf GGUF) - > ~/alla.gguf")
+        c.prender("sim-f:~/alla.gguf", listas=["sim-f"])
+        igual({c.pedir(charla("n%d" % i))[2].getheader("X-Enjambre-PC") for i in range(3)}, {"sim-f"})
+        assert "sim-g" not in c.dicho() and "copi" not in c.dicho(), c.dicho()
+        igual(en_pc("f", "find ~/.enjambre/ia -name 'alla*'"), "")
+
+
+def t_ia_modelo_de_ollama():
+    with ia("de-ollama") as c:
+        c.modelo.unlink()
+        en_pc("g", """cd ~ && mkdir -p .ollama/models/blobs .ollama/models/manifests/registry.ollama.ai/library/de-ollama
+            head -c 5000 /dev/urandom | cat <(printf GGUF) - > .ollama/models/blobs/sha256-abc
+            echo '{"layers": [{"mediaType": "application/vnd.ollama.image.license", "digest": "sha256:no"},
+              {"mediaType": "application/vnd.ollama.image.model", "digest": "sha256:abc"}]}' > .ollama/models/manifests/registry.ollama.ai/library/de-ollama/7b""")
+        foto = "cd ~/.ollama && find . -type f -printf '%p %T@ %s\\n' | sort"
+        antes, (_, o, e) = en_pc("g", foto), c("ia")
+        assert re.search(r"de-ollama:7b +1 MB +sim-g$", o, re.M), o + e
+        c.prender("de-ollama", listas=["sim-g"])
+        assert "copi" not in c.dicho() and "sim-f" not in c.dicho(), c.dicho()
+        c.prendido.send_signal(signal.SIGINT)
+        c.prendido.wait(20)
+        c.prender("de-ollama:7b", "--en", "sim-f,sim-g", listas=["sim-f", "sim-g"])
+        assert "traigo el modelo de sim-g" in c.dicho() and "sim-f: copio" in c.dicho(), c.dicho()
+        igual(en_pc("g", foto), antes, "tocó la carpeta de Ollama")
+        assert re.search(r"de-ollama:7b +1 MB +.*sim-f", c("ia")[1])
+
+
+def t_ia_no_entra():
+    with ia("grande") as c:
+        os.truncate(c.modelo, 900 << 30)
+        cod, o, e = sin_traza(c, "ia", str(c.modelo))
+        assert cod == 2 and "sim-f: el modelo no entra" in e and "sim-g: el modelo no entra" in e and "bajo" not in e, (cod, o, e)
+        cod, o, e = sin_traza(c, "ia", str(c.modelo), "--memoria", "100M")
+        assert cod == 2 and "lugar en el disco" in e, (cod, o, e)
+        igual(en_pc("f", "find ~/.enjambre/ia -name 'grande*'"), "")
+
+
+def t_ia_programa_cambiado():
+    """Usa la PC a: deja su ~/.enjambre/ia rota a propósito."""
+    with ia("suma", pcs="a") as c:
+        aca, bueno = c.dir / "casa/.enjambre/ia", (TMP / "llama.tar.gz").read_bytes()
+        archivo = aca / "llama-b13368-bin-ubuntu-vulkan-x64.tar.gz"
+        (c.dir / "otro.tar.gz").write_bytes(bueno[:-1] + b"x")
+        c.env["LLAMA"] = "file://%s" % (c.dir / "otro.tar.gz")
+        cod, o, e = sin_traza(c, "ia", str(c.modelo), "--memoria", "100M")
+        assert cod == 2 and "no lo uso" in e, (cod, o, e)
+        igual(list(aca.iterdir()), [], "quedó lo que no servía")
+        c.env["LLAMA"] = "file:///no/existe"
+        cod, o, e = sin_traza(c, "ia", str(c.modelo), "--memoria", "100M")
+        assert cod == 2 and "a mano" in e, (cod, o, e)
+        del c.env["LLAMA"]
+        archivo.write_bytes(bueno[:1000])               # quedó a medio bajar
+        c.prender(listas=["sim-a"])
+        igual(archivo.read_bytes() == bueno, True)
+        c.prendido.send_signal(signal.SIGINT)
+        c.prendido.wait(20)
+        # Allá cambió, con el mismo largo y la misma fecha.
+        en_pc("a", "cd ~/.enjambre/ia && rm -r llama-b13368 && cp -p %s x && printf x | dd of=%s bs=1 seek=50 conv=notrunc && touch -r x %s && rm x"
+              % ((archivo.name,) * 3))
+        c.prender()
+        igual(c.prendido.wait(60), 1, c.dicho())
+        assert "llegó dañado" in c.dicho() and not c.notas("a")[1:], c.dicho()
+        c.prender(listas=["sim-a"])
+        assert "cerralo" in c("limpiar", "--ia")[2]
+        c.prendido.send_signal(signal.SIGINT)
+        c.prendido.wait(20)
+        en_pc("a", "echo mio > ~/mio.gguf")
+        cod, o, e = c("limpiar", "--ia")
+        assert cod == 0 and "sim-a: borrados" in o, (cod, o, e)
+        igual(en_pc("a", "ls -d ~/.enjambre/ia; cat ~/mio.gguf"), "mio")
+
+
 def t_zz_pc_apagada_y_congelada():
     """Primero se congela c (sin cerrar la conexión); después se apaga."""
     c = Caso("caida", pcs="cd", archivos={"x": "x"}, tolerancia=12, ajustes={"c": "preferencia = 50\n"})
@@ -903,6 +1275,7 @@ def principal():
     casos = [(n, f) for n, f in sorted(globals().items()) if n.startswith("t_") and filtro in n]
     inicio, malos = time.time(), []
     try:
+        empaquetar_llama()
         levantar()
         print("PCs simuladas listas en %.0f s" % (time.time() - inicio), flush=True)
 

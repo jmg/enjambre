@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from enjambre import base, config, copia, partir, reparto
+from enjambre import base, config, copia, ia, modelos, partir, repartidor, reparto
 from enjambre.config import PC, Error
 
 
@@ -242,6 +242,116 @@ class Cola(unittest.TestCase):
                              sorted([uids["corriendo"].split("-")[0], uids["cancelada"], "ajena-1"]))
             self.assertEqual(base.huerfanas("a", medida_), [uids["lista"], uids["fallo"], uids["cancelada"]])
             self.assertTrue(base.hubo_cortes(60))
+
+
+def modelo(nombre="m:latest", huella="a" * 12, bytes_=4 << 30):
+    return {"nombre": nombre, "ruta": "/r/" + nombre, "bytes": bytes_, "huella": huella}
+
+
+def hallado(*lista, pedido=None, **k):
+    return {"casa": "/home/ana", "arquitectura": "x86_64", "libc": "glibc 2.39", "modelos": list(lista), "sin_permiso": [],
+            "pedido": pedido, **k}
+
+
+class IA(unittest.TestCase):
+    def replica(self, nombre, velocidad, en_curso=0, lugares=2):
+        r = repartidor.Replica(nombre, "/x")
+        r.velocidad, r.en_curso, r.lugares = velocidad, en_curso, lugares
+        return r
+
+    def test_a_cual_va_cada_pedido(self):
+        rapida, lenta = self.replica("rapida", 50), self.replica("lenta", 5)
+        self.assertIs(repartidor.elegir([lenta, rapida]), rapida)
+        rapida.en_curso = 5
+        self.assertIs(repartidor.elegir([lenta, rapida]), rapida)           # así y todo termina antes
+        rapida.en_curso = 20
+        self.assertIs(repartidor.elegir([lenta, rapida]), lenta)
+        rapida.en_curso, lenta.en_curso = 0, 1
+        self.assertIs(repartidor.elegir([lenta, rapida], lenta), lenta)     # ya tiene leída la charla
+        lenta.en_curso = 2
+        self.assertIs(repartidor.elegir([lenta, rapida], lenta), rapida)    # llena
+        self.assertIs(repartidor.elegir([rapida], lenta), rapida)           # se cayó
+        self.assertIsNone(repartidor.elegir([]))
+
+    def test_reconoce_la_charla(self):
+        def clave(*mensajes):
+            return repartidor.charla(json.dumps({"messages": [{"role": r, "content": c} for r, c in mensajes]}))
+        uno = clave(("system", "s"), ("user", "hola"))
+        self.assertEqual(uno, clave(("system", "s"), ("user", "hola"), ("assistant", "qué tal"), ("user", "bien")))
+        self.assertNotEqual(uno, clave(("system", "s"), ("user", "chau")))
+        for raro in (b"", b"[]", b"{", b'{"messages": [1]}', b'{"messages": 5}', b'{"input": "x"}'):
+            self.assertIsNone(repartidor.charla(raro), raro)
+
+    def test_que_modelo_es(self):
+        aca, alla = modelo("Coder:latest"), modelo("coder:latest", "b" * 12)
+        r = ia.resolver("coder", {"b": hallado(alla), "aca": hallado(aca), "c": hallado(modelo("copia.gguf"))}, "aca")
+        self.assertEqual((r["huella"], set(r["donde"]), r["distintos"]), (aca["huella"], {"aca", "c"}, ["b"]))
+        self.assertEqual(ia.resolver("coder", {"b": hallado(modelo("coder:7b"))}, "aca")["donde"], {"b": "/r/coder:7b"})
+        self.assertEqual(ia.resolver("x.gguf", {"b": hallado(alla, pedido=modelo("x.gguf", "c" * 12))}, "aca")["donde"], {"b": "/r/x.gguf"})
+        for lista, dice in (([modelo("coder:7b"), modelo("coder:3b", "b" * 12)], "varios"), ([modelo("otro:1b")], "otro:1b"), ([], "gguf")):
+            with self.assertRaisesRegex(Error, dice):
+                ia.resolver("coder", {"b": hallado(*lista)}, "aca")
+        with self.assertRaisesRegex(Error, "no existe"):
+            ia.resolver("x.gguf", {"b": hallado(pedido={"error": "no existe"})}, "aca")
+
+    def test_ruta_en_otra_pc(self):
+        with mock.patch.object(config, "buscar_pc", lambda n: PC(n, n)):
+            self.assertEqual(ia.partir_ruta("b:/datos/x.gguf"), (B, "/datos/x.gguf"))
+            self.assertEqual(ia.partir_ruta("b:x.gguf"), (B, "x.gguf"))
+            for otro in ("qwen:7b", "hf.co/ana/m:Q4", "/x/y.gguf", "coder"):
+                self.assertIsNone(ia.partir_ruta(otro), otro)
+
+    def test_si_entra(self):
+        pc, m = PC("a", "a", dejar_memoria=1000), medida(disp=9000, gpus=[GPU])
+        self.assertEqual(ia.memoria_que_pide(7000, pc, medida(disp=9000)), 7000)
+        self.assertIsNone(ia.memoria_que_pide(8001, pc, medida(disp=9000)))
+        self.assertEqual(ia.memoria_que_pide(7000, pc, m), 7000 - 3976)      # de los 5000 de la placa quedan 1024 libres
+        self.assertEqual(ia.memoria_que_pide(4000, pc, m), 1024)
+        self.assertIsNone(ia.memoria_que_pide(12000, pc, m))
+        m["disco_libre"], suyo, ajeno = 3000, {**modelo(), "donde": {"a": "/x"}}, {**modelo(), "donde": {"b": "/x"}}
+        self.assertIsNone(ia.por_que_no(pc, m, hallado(), suyo, 7000))
+        for d, que, pide, dice in ((hallado(), ajeno, 7000, "disco"), (hallado(), suyo, 12000, "no entra"),
+                                   (hallado(libc="glibc 2.31"), suyo, 1, "22.04"), (hallado(arquitectura="aarch64"), suyo, 1, "aarch64"),
+                                   (hallado(casa="/" + "x" * 80), suyo, 1, "larga")):
+            self.assertIn(dice, ia.por_que_no(pc, m, d, que, pide))
+
+    def test_modelos_de_ollama(self):
+        with tempfile.TemporaryDirectory() as d:
+            for ruta, capas in (("registry.ollama.ai/library/coder/7b", ["model"]), ("registry.ollama.ai/ana/m/latest", ["license", "model"]),
+                                ("hf.co/ana/m/Q4", ["model"]), ("registry.ollama.ai/library/roto/1", ["license"])):
+                f = Path(d, "manifests", ruta)
+                f.parent.mkdir(parents=True)
+                f.write_text(json.dumps({"layers": [{"mediaType": "application/vnd.ollama.image." + c, "digest": "sha256:" + c} for c in capas]}))
+            Path(d, "manifests/registry.ollama.ai/library/coder/basura").write_text("{")
+            self.assertEqual(sorted(modelos.de_ollama(d)), [(n, d + "/blobs/sha256-model") for n in ("ana/m:latest", "coder:7b", "hf.co/ana/m:Q4")])
+
+    def test_ficha(self):
+        with tempfile.TemporaryDirectory() as d:
+            for nombre, datos in (("a", b"GGUF" + b"x" * 3000000), ("b", b"GGUF" + b"x" * 2999999 + b"y"), ("c", b"PK")):
+                Path(d, nombre).write_bytes(datos)
+            Path(d, "enlace").symlink_to("a")
+            a, b, enlace = (modelos.ficha(d + "/" + x) for x in ("a", "b", "enlace"))
+            self.assertEqual((a["huella"], a["bytes"], a["ruta"]), (enlace["huella"], 3000004, enlace["ruta"]))
+            self.assertNotEqual(a["huella"], b["huella"])
+            self.assertRaises(ValueError, modelos.ficha, d + "/c")
+
+    def test_programa_cambiado_o_a_medio_bajar(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(ia, "CARPETA", Path(d)), mock.patch.object(ia, "avisar"):
+            bueno, archivo = Path(d, "bueno"), Path(d, ia.ARCHIVO)
+            bueno.write_bytes(b"programa")
+            with mock.patch.object(ia, "SUMA", ia._suma(bueno)), mock.patch.object(ia, "URL", bueno.as_uri()):
+                archivo.write_bytes(b"progr")
+                self.assertEqual(ia.programa().read_bytes(), b"programa")
+                archivo.unlink()
+                bueno.write_bytes(b"Programa")
+                self.assertRaisesRegex(Error, "no lo uso", ia.programa)
+                bueno.unlink()
+                self.assertRaisesRegex(Error, "a mano", ia.programa)
+            self.assertEqual(os.listdir(d), [])
+
+    def test_lo_que_falta(self):
+        self.assertIn("apt install libgomp1", ia.explicar("falta \tlibgomp.so.1 => not found"))
+        self.assertIn("22.04", ia.explicar("falta ./llama-server: /lib/libc.so.6: version `GLIBC_2.38' not found (required by x)"))
 
 
 class Textos(unittest.TestCase):

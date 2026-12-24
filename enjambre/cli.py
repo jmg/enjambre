@@ -26,6 +26,7 @@ AYUDA = """Reparte trabajo entre tus PCs.
   enjambre blender x.blend --cuadros 1-250
   enjambre encolar "cmd"                  lo deja en la cola y vuelve
   enjambre cola | ver N | cancelar N
+  enjambre ia MODELO                      un modelo de IA en tus PCs, con chat y API
   enjambre panel                          panel en el navegador
   enjambre pc agregar NOMBRE              suma una PC (por SSH)
 """
@@ -378,6 +379,23 @@ def c_panel(a):
     return 0
 
 
+def c_ia(a):
+    from . import ia
+    i = a.modelo.index("--") if "--" in a.modelo else len(a.modelo)
+    if not i:
+        return ia.listar()
+    despues = armar().parse_args(["ia", *a.modelo[1:i]])        # las opciones van antes o después del modelo
+    if despues.modelo:
+        raise Error("Sobra «%s». Lo que es para llama-server va al final, después de --." % despues.modelo[0])
+    for nombre in ("en", "puerto", "cpus", "memoria"):
+        if getattr(despues, nombre) is not None:
+            setattr(a, nombre, getattr(despues, nombre))
+    if a.cpus is not None and a.cpus < 1:
+        raise Error("«cpus» tiene que ser 1 o más.")
+    return ia.servir(a.modelo[0], [x.strip() for x in (a.en or "").split(",") if x.strip()], _puerto(a.puerto or "8378")[0],
+                     a.cpus or 4, config.megas(a.memoria) if a.memoria else None, a.modelo[i + 1:])
+
+
 def c_pc(a):
     if a.accion == "lista":
         tabla([("PC", "DESTINO", "")] + [(p.nombre, p.ssh or "esta PC", "" if p.activa else "en pausa")
@@ -472,6 +490,9 @@ def c_limpiar(a):
                 ruta = ".enjambre/proyectos/" + proy.clave
                 r = subprocess.run(red.ssh(pc) + [pc.ssh, "rm -rf -- " + shlex.quote(ruta)], stdin=subprocess.DEVNULL)
                 print("%s: %s" % (pc.nombre, "borrada la copia de " + proy.raiz.name if r.returncode == 0 else "no se pudo"))
+    if a.ia:
+        from . import ia
+        ia.limpiar()
     return 0
 
 
@@ -543,6 +564,14 @@ def armar():
     q = s.add_parser("panel", help="panel en el navegador")
     q.add_argument("--puerto", type=int, default=8377)
     q.set_defaults(f=c_panel)
+    q = s.add_parser("ia", help="un modelo de IA en las PCs; sin modelo, dice cuáles hay")
+    q.add_argument("--en", metavar="PC,PC", help="solo en esas PCs")
+    q.add_argument("--puerto", metavar="8378", help="el de acá")
+    q.add_argument("--cpus", type=int, help="hilos que usa en cada PC (4)")
+    q.add_argument("--memoria", metavar="8G", help="lo que ocupa el modelo andando, si el cálculo no acierta")
+    q.add_argument("modelo", nargs=argparse.REMAINDER,
+                   help="un .gguf, PC:/ruta/x.gguf o el nombre de uno de Ollama; después de --, opciones de llama-server")
+    q.set_defaults(f=c_ia)
     q = s.add_parser("pc", help="las PCs")
     q.add_argument("accion", choices=["lista", "agregar", "probar", "pausar", "activar", "quitar"])
     q.add_argument("nombre", nargs="?")
@@ -552,6 +581,7 @@ def armar():
     q = s.add_parser("limpiar", help="borra tareas viejas y, con --copias, este proyecto de las otras PCs")
     q.add_argument("--dias", type=int, default=30)
     q.add_argument("--copias", action="store_true")
+    q.add_argument("--ia", action="store_true", help="de las otras PCs, el programa y los modelos que copió «enjambre ia»")
     q.add_argument("--raiz")
     q.set_defaults(f=c_limpiar)
     q = s.add_parser("_manejar")

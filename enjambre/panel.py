@@ -71,7 +71,8 @@ def es_mia(puerto):
     """¿La conexión es de este usuario? Los comandos no los tiene que ver otro de la misma PC."""
     for linea in (leer("/proc/net/tcp") + leer("/proc/net/tcp6")).splitlines():
         c = linea.split()
-        if c[1].endswith("0100007F:%04X" % puerto) and c[7].isdigit() and int(c[7]) in (0, os.getuid()):
+        # 06: una que ya se cerró desde ese puerto. Figura como de root, sea de quien sea.
+        if c[1].endswith("0100007F:%04X" % puerto) and c[3] != "06" and c[7].isdigit() and int(c[7]) in (0, os.getuid()):
             return True
     return False
 
