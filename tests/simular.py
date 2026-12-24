@@ -920,6 +920,12 @@ def t_seguro_pc_que_contesta_mal():
         igual((cod, o), (0, "sim-b\n"), e)
 
 
+def no_se_puede_escribir(c):
+    """Ni en la otra PC ni, por error, en el disco de esta."""
+    igual(c.aca("(echo x > ~/datos/perdido) 2>/dev/null || echo NO; mkdir -p ~/datos/a/b 2>/dev/null || echo NO"), "NO\nNO\n")
+    igual(os.listdir(c.abajo), [])
+
+
 def t_datos_ida_y_vuelta():
     c = CasoDatos("ida")
     for args in (["datos"], ["correr", "--datos", "true"]):
@@ -936,10 +942,9 @@ def t_datos_ida_y_vuelta():
     igual(c.aca("grep -c %s /proc/self/mounts" % c.abajo), "1\n")
     cod, o, e = c("datos", "soltar")
     assert cod == 0 and "Soltada" in o, (cod, o, e)
-    assert "denied" in c.aca("echo x > ~/datos/perdido") and "denied" in c.aca("mkdir -p ~/datos/a/b")
-    igual(os.listdir(c.abajo), [])
+    no_se_puede_escribir(c)
     c.compartir("--solo-leer")
-    assert "Read-only" in c.aca("echo x > ~/datos/no") and "hola" in c.aca("cat ~/datos/saludo")
+    igual(c.aca("(echo x > ~/datos/no) 2>/dev/null || cat ~/datos/saludo"), "hola\n")
     c.compartir()
     igual(c.aca("echo si > ~/datos/si; cat ~/datos/si"), "si\n")
 
@@ -988,11 +993,10 @@ def t_datos_muere_sshfs():
     c = CasoDatos("muere")
     c.compartir()
     c.matar("sshfs")
-    for orden in ("echo x > ~/datos/perdido", "mkdir -p ~/datos/a/b"):
-        assert re.search("denied|not connected", c.aca(orden)), orden
-    c.aca("fusermount3 -uz ~/datos")                        # tampoco si alguien la limpia a mano
-    assert "denied" in c.aca("echo x > ~/datos/perdido")
-    igual(os.listdir(c.abajo), [])
+    no_se_puede_escribir(c)
+    c.aca("fusermount3 -uz ~/datos || fusermount -uz ~/datos")          # tampoco si alguien la limpia a mano
+    igual(c.aca("grep -c %s /proc/self/mounts" % c.abajo), "0\n")
+    no_se_puede_escribir(c)
     c.compartir()
     c.matar("sshfs")
     igual(c("datos")[0], 0)
@@ -1094,6 +1098,21 @@ def t_datos_se_corta_en_el_medio():
         o, e = o.decode(), e.decode()
         assert p.returncode == 0 and "FIN-aca" in o and o.endswith("hola\nFIN-sim-a\n") and "se cortó" in e, (que, p.returncode, o, e)
         igual(c("datos")[0], 0)
+
+
+def t_datos_se_pierde_la_del_disco():
+    """Con el disco lejos, acá tampoco hay carpeta: espera a que vuelva."""
+    red = Wifi("a")
+    c = CasoDatos("lejos", archivos={"x": "x"}, redes={"a": red}, tolerancia=12)
+    c.compartir()
+    p = c.abrir("correr", "--cpus", "1", "--memoria", "50M", "--datos",
+                "echo x >> ~/veces-lejos; [ $(wc -l < ~/veces-lejos) = 2 ] || sleep 300; echo $ENJAMBRE_PC; cat $DATOS/saludo")
+    hasta(lambda: en_pc("a", "cat ~/veces-lejos"), que="arrancar")
+    red.mudo = True
+    hasta(lambda: "aca: ~/datos no contesta" in (c.dir / "datos/registros/1.log").read_text(), que="probar acá")
+    red.volver()
+    o, e = p.communicate(timeout=100)
+    igual((p.returncode, o.decode()), (0, "sim-a\nhola\n"), e.decode())
 
 
 def t_datos_escribir_una_vez():
