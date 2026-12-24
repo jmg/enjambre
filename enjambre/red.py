@@ -48,12 +48,23 @@ def ssh(pc, tunel=False, espera=6):
 
 def _agente(pc, modo, espera=6):
     if pc.local:
-        return [sys.executable, "-c", ARRANQUE, modo]
-    return ssh(pc, espera=espera) + [pc.ssh, "exec python3 -c %s %s" % (shlex.quote(ARRANQUE), modo)]
+        return [sys.executable, "-I", "-c", ARRANQUE, modo]
+    return ssh(pc, espera=espera) + [pc.ssh, "exec python3 -I -c %s %s" % (shlex.quote(ARRANQUE), modo)]
 
 
 def _sobre():
     return b"%d\n" % len(CODIGO) + CODIGO
+
+
+def revisada(m):
+    """Cada dato con su tipo: una PC que contesta mal no tiene que trabar a las demás."""
+    def n(x):
+        return min(max(0, x), 1 << 50)
+    return {**{k: str(m[k]) for k in ("host", "python", "arranque")},
+            **{k: n(m[k]) for k in ("cpus", "uso", "carga", "memoria", "disponible", "disco_libre")},
+            "gpus": [{"nombre": str(g["nombre"]), **{k: n(g[k]) for k in ("memoria", "libre", "uso")}} for g in m["gpus"]],
+            "activos": [{"uid": str(a["uid"]), "cpus": n(a["cpus"]), "memoria": n(a["memoria"]), "gpu": bool(a["gpu"])}
+                        for a in m["activos"]]}
 
 
 def medir(pc, espera=6):
@@ -77,7 +88,10 @@ def _medir(pc, espera):
         raise Perdida("no contestó en 15 s")
     for linea in reversed(r.stdout.decode("utf-8", "replace").splitlines()):
         if linea.startswith("{"):
-            return json.loads(linea)
+            try:
+                return revisada(json.loads(linea))
+            except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+                raise Perdida("contestó algo que no entiendo")
     lineas = [x for x in r.stderr.decode("utf-8", "replace").strip().splitlines() if x.strip()]
     raise (Rechazo if r.returncode == 255 else Perdida)(
         lineas[-1][:200] if lineas else "no contestó (código %s)" % r.returncode)

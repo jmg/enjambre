@@ -67,6 +67,8 @@ enjambre correr "npm run dev" --vivo --puerto 3000
 enjambre partir "ffmpeg -i {} {}.webm" --archivos 'videos/*.mp4' --traer videos
 ```
 
+`{}` va sin comillas: enjambre se las pone, así que los nombres con espacios andan.
+
 **Probar con varios valores o por tramos:**
 
 ```bash
@@ -125,7 +127,7 @@ Opciones de las tareas:
 |---|---|
 | `--en PC` | Solo en esa PC |
 | `--cpus 4`, `--memoria 4G`, `--gpu` | Lo que reserva. Sirve para no saturar la PC; no es un tope. La GPU, solo NVIDIA |
-| `--traer RUTA` | Trae ese archivo o carpeta al terminar |
+| `--traer RUTA` | Trae ese archivo o carpeta al terminar. Nunca `.git` ni nada que caiga fuera del proyecto |
 | `--limite 10m` | La corta si se pasa |
 | `--prioridad 5` | Más alto, antes |
 | `--una-vez` | No repetirla si se pierde la PC |
@@ -175,6 +177,7 @@ Por PC, en `~/.config/enjambre/config.ini`:
 - Los tests corren una parte por PC a la vez, porque suelen usar puertos y bases fijas.
 - Las tareas no reciben teclado ni las variables de tu terminal: ponelas en el comando, `"FOO=1 npm test"`.
 - Los contenedores de Docker que deje prendidos una tarea no se apagan solos.
+- `correr`, `tests` y `partir` ejecutan código del proyecto: no los uses en un repo en el que no confíes.
 - Para algo de pocos segundos, copiar puede tardar más que correrlo.
 
 ## Problemas comunes
@@ -192,6 +195,7 @@ Por PC, en `~/.config/enjambre/config.ini`:
 ```bash
 python3 -m unittest tests/test_reparto.py    # rápidas
 python3 tests/simular.py                     # 5 PCs y un Wi-Fi con cortes, simulados con Docker: 2 minutos
+python3 tests/caos.py 200                    # 200 segundos de cortes y PCs congeladas al azar
 ```
 
 La simulación usa SSH de verdad y prueba cortes de señal, PCs que se apagan, discos llenos y cancelaciones. Las

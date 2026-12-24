@@ -651,7 +651,7 @@ def t_raro_veinte_a_la_vez():
 
 def t_raro_sesenta_partes():
     c = Caso("sesenta", archivos={"x": "x"})
-    cod, o, e = c("partir", "--cpus", "1", "--memoria", "20M", "--partes", "60", "--todo", "echo P{parte}")
+    cod, o, e = c("partir", "--cpus", "1", "--memoria", "20M", "--partes", "60", "--todo", "echo P{parte}", limite=300)
     igual(cod, 0, o[-800:] + e)
     igual(sorted(int(x) for x in re.findall(r"\| P(\d+)", o)), list(range(1, 61)))
 
@@ -804,6 +804,75 @@ def t_raro_puerto_ocupado():
     cod, o, e = c("correr", "--cpus", "1", "--puerto", "%d:3000" % s.getsockname()[1], "echo CORRIO")
     s.close()
     assert cod == 2 and "puerto" in e and "CORRIO" not in o, (cod, o, e)
+
+
+def t_seguro_repo_ajeno():
+    """Un json.py en el proyecto, o en la carpeta personal de la otra PC, no se ejecuta ni rompe nada."""
+    c = Caso("json", pcs="a", local=True, archivos={"json.py": "open('EJECUTADO','w')", "struct.py": "open('EJECUTADO','w')"})
+    en_pc("a", "echo \"open('EJECUTADO','w')\" | tee ~/json.py ~/struct.py")
+    try:
+        cod, o, e = sin_traza(c, "estado")
+        assert cod == 0 and "sim-a" in o and "no contesta" not in o, (cod, o, e)
+        for pc in ("sim-a", "aca"):
+            cod, o, e = sin_traza(c, "correr", "--cpus", "1", "--memoria", "50M", "--en", pc, "echo ok")
+            igual((cod, o), (0, "ok\n"), e)
+        igual(en_pc("a", "find ~ -name EJECUTADO"), "")
+        assert not (c.p / "EJECUTADO").exists()
+    finally:
+        en_pc("a", "rm -f ~/json.py ~/struct.py")
+
+
+def t_seguro_nombres_que_se_ejecutan():
+    c = Caso("comillas", archivos={"v/$(touch EJEC).mp4": "1", "v/b; touch EJEC;.mp4": "2", "v/mi video.mp4": "3"})
+    for plantilla in ('cat "{}"', "cat '{}'", "bash -c 'cat {}'"):
+        cod, o, e = sin_traza(c, "partir", "--cpus", "1", "--archivos", "v/*", plantilla)
+        assert cod == 2 and "comillas" in e, (cod, o, e)
+    cod, o, e = sin_traza(c, "partir", "--cpus", "1", "--memoria", "50M", "--todo", "--archivos", "v/*", "cat {}; ls | grep -c EJEC")
+    igual(sorted(re.findall(r"\| (\d)0$", o, re.M)), ["1", "2", "3"], o + e)
+    cod, o, e = sin_traza(c, "partir", "--cpus", "1", "--memoria", "50M", "--todo", "--valores", "1,2", "python3 -c 'print({}+1)'")
+    igual(cod, 0, o + e)
+
+
+def t_seguro_lo_que_vuelve():
+    """Lo que se trae no toca .git ni sale del proyecto, ni siquiera con un enlace."""
+    c = Caso("vuelve", pcs="a", archivos={"x": "x", ".git/HEAD": "ref: refs/heads/main"})
+    fuera = c.dir / "fuera"
+    fuera.mkdir()
+    base = ["correr", "--cpus", "1", "--memoria", "50M"]
+    cod, o, e = sin_traza(c, *base, "--traer", ".", "mkdir -p .git sub; echo MALO | tee .git/HEAD > sub/ok")
+    igual((cod, (c.p / ".git/HEAD").read_text(), (c.p / "sub/ok").read_text()), (0, "ref: refs/heads/main", "MALO\n"), e)
+    igual(sin_traza(c, *base, "--traer", ".git/hooks/pre-commit", "true")[0], 2)
+    cod, o, e = sin_traza(c, *base, "--traer", "s", "--traer", "s/clave", "ln -s ../fuera s; mkdir -p ../fuera; echo MALO > s/clave")
+    assert cod and "enlace" in e, (cod, o, e)
+    cod, o, e = sin_traza(c, *base, "--traer", "s/clave", "echo CORRIO")
+    assert cod == 2 and "CORRIO" not in o, "tenía que avisar antes de correr: %r" % ((cod, o, e),)
+    igual(list(fuera.iterdir()), [], "se escribió fuera del proyecto")
+
+
+def t_seguro_no_se_ve_con_ps():
+    c = Caso("ps", pcs="c", archivos={"x": "x"}, ajustes={"c": "antes = export TOKEN=DE-ANTES"})
+    p = c.abrir("correr", "--cpus", "1", "CLAVE=DEL-COMANDO; [ $TOKEN = DE-ANTES ] && touch ya; sleep 4; echo $CLAVE")
+    hasta(lambda: en_pc("c", "find ~/.enjambre/proyectos -name ya"), 30, "que arranque")
+    ps = en_pc("c", "ps axww -o args || cat /proc/[0-9]*/cmdline | tr '\\0' ' '")
+    o, e = p.communicate(timeout=60)
+    igual((p.returncode, o), (0, b"DEL-COMANDO\n"), e)
+    assert "sleep 4" in ps and "DE-ANTES" not in ps and "DEL-COMANDO" not in ps, ps
+
+
+def t_seguro_pc_que_contesta_mal():
+    c = Caso("miente", archivos={"x": "x"})
+    falso = c.dir / "ssh-falso"
+    falso.mkdir()
+    (falso / "ssh").write_text("#!/bin/bash\ncase \"$*\" in *sim-a*medir*) cat >/dev/null; cat '%s';; *) exec /usr/bin/ssh \"$@\";; esac\n"
+                               % (c.dir / "malo.json"))
+    (falso / "ssh").chmod(0o755)
+    c.env["PATH"] = "%s:%s" % (falso, os.environ["PATH"])
+    for malo in ("[]", '{"host": 1}', '{"cpus": "muchas", "gpus": null}', '{"a":' * 3000):
+        (c.dir / "malo.json").write_text(malo + "\n")
+        cod, o, e = sin_traza(c, "estado")
+        assert "sim-b" in o, (malo[:30], cod, o, e)
+        cod, o, e = sin_traza(c, "correr", "--cpus", "1", "--memoria", "50M", "hostname")
+        igual((cod, o), (0, "sim-b\n"), e)
 
 
 def t_zz_pc_apagada_y_congelada():

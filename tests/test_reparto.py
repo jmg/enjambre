@@ -23,6 +23,37 @@ GPU = {"nombre": "x", "memoria": 6000, "libre": 5000, "uso": 0}
 A, B = PC("a", "a"), PC("b", "b")
 
 
+class Seguridad(unittest.TestCase):
+    def test_llaves_entre_comillas(self):
+        for mal in ('cat "{}"', "cat '{}'", "bash -c 'cat {}'", 'echo "a \\" {}"', "echo 'a' \"$(cat {})\""):
+            self.assertTrue(partir.entre_comillas(mal), mal)
+        for bien in ("cat {}", "echo 'a' {} \"b\"", "echo \\\" {}", "echo it\\'s {}"):
+            self.assertFalse(partir.entre_comillas(bien), bien)
+
+    def test_proyecto_de_otro_usuario(self):
+        with tempfile.TemporaryDirectory() as d:
+            sub = Path(d).resolve() / "trabajo"
+            sub.mkdir()
+            (sub.parent / ".enjambre.ini").write_text("[proyecto]\npreparar = id\n")
+            self.assertEqual(config.proyecto(sub).raiz, sub.parent)
+            with mock.patch("os.getuid", return_value=os.getuid() + 1):
+                self.assertRaises(Error, config.proyecto, sub)
+                self.assertEqual(config.proyecto(sub, raiz=sub.parent).raiz, sub.parent)
+
+    def test_config_solo_para_uno(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(config, "DIR_CONFIG", Path(d) / "c"), \
+                mock.patch.object(config, "ARCHIVO", Path(d) / "c/config.ini"):
+            antes = os.umask(0)
+            try:
+                config.guardar(config.leer_ini(Path("/dev/null")))
+            finally:
+                os.umask(antes)
+            self.assertEqual((Path(d) / "c").stat().st_mode & 0o777, 0o700)
+
+    def test_sin_control(self):
+        self.assertEqual(config.sin_control("a\x1b]0;x\x07b\nñ日"), "a ]0;x b\nñ日")
+
+
 class Reparto(unittest.TestCase):
     def turno(self, uid, espera, medidas, reservas=None, ahora=10, pcs=(A, B)):
         return reparto.turno(uid, espera, list(pcs), medidas, reservas or {}, ahora)

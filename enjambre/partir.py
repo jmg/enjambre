@@ -10,7 +10,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from . import base, red, reparto
-from .config import Error, pcs
+from .config import Error, pcs, sin_control
 from .copia import NUNCA
 from .ejecutar import Ejecutor, Grupo
 
@@ -37,7 +37,24 @@ def citar(texto):
 
 
 def legible(texto):
-    return os.fsencode(texto).decode("utf-8", "replace").replace("\n", " ")
+    return sin_control(os.fsencode(texto).decode("utf-8", "replace").replace("\n", " "))
+
+
+def entre_comillas(plantilla):
+    """¿Hay un {} dentro de comillas? Ahí las que pone citar() las cierran, y el valor se ejecuta."""
+    abierta, i = None, 0
+    while i < len(plantilla):
+        if abierta and plantilla.startswith("{}", i):
+            return True
+        c = plantilla[i]
+        if c == "\\" and abierta != "'":
+            i += 1
+        elif c == abierta:
+            abierta = None
+        elif c in "'\"" and not abierta:
+            abierta = c
+        i += 1
+    return False
 
 
 def rango(texto, bloque):
@@ -176,7 +193,7 @@ def correr_grupo(proy, partes, opciones, *, cpus, memoria, gpu, prioridad, todo=
         def avisar(texto):
             if not texto.startswith(("copiado", "copiando", "corriendo", "esperando")):
                 with candado:
-                    decir("%s · %s" % (etiqueta.ljust(ancho), texto))
+                    decir("%s · %s" % (etiqueta.ljust(ancho), sin_control(texto)))
         e = Ejecutor(id_, proy, grupo, mostrar, avisar)
         e.cancelar = cancelar
         codigo = e.correr()

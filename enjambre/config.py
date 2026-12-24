@@ -21,6 +21,11 @@ class Error(Exception):
     """Algo que la persona puede arreglar: se muestra sin traza."""
 
 
+def sin_control(texto):
+    """Para mostrar: un nombre de archivo o un error ajeno no puede darle órdenes a la terminal."""
+    return re.sub(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]", " ", texto)
+
+
 def megas(texto):
     """'4G', '512M' o '2048' (MB) a MB."""
     m = re.fullmatch(r"\s*(\d+(?:[.,]\d+)?)\s*([gGmM]?)[bB]?\s*", str(texto))
@@ -89,6 +94,7 @@ def _leer():
 
 def guardar(c):
     DIR_CONFIG.mkdir(parents=True, exist_ok=True)
+    os.chmod(DIR_CONFIG, 0o700)     # quien escriba acá corre comandos en todas las PCs
     nuevo = ARCHIVO.with_suffix(".tmp")
     with open(nuevo, "w", encoding="utf-8") as f:
         f.write("# PCs de enjambre. Se puede editar a mano; las opciones están en el README.\n\n")
@@ -172,6 +178,9 @@ def proyecto(desde=None, raiz=None):
                      if (d / ARCHIVO_PROYECTO).exists() or (d / ".git").exists()), None)
         if base is None:
             base = next((d for d in [aca, *aca.parents] if any((d / m).exists() for m in MARCAS)), aca)
+        for f in [base / m for m in (ARCHIVO_PROYECTO, ".git", *MARCAS)] if base != aca else []:
+            if f.exists() and f.lstat().st_uid not in (0, os.getuid()):     # como uno plantado en /tmp
+                raise Error("%s es de otro usuario, y sus comandos correrían como vos. Si confiás: --raiz %s" % (f, base))
     casa = Path.home().resolve()
     if base == casa or base in casa.parents:
         raise Error("La carpeta a copiar sería %s entera. Entrá a la carpeta del proyecto." % base)

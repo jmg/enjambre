@@ -1,9 +1,11 @@
 """Panel web, solo lectura y solo desde esta PC."""
 import json
+import os
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import base, config, red, reparto
+from .agente import leer
 
 PAGINA = r"""<!doctype html><html lang="es"><meta charset="utf-8"><title>enjambre</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -65,8 +67,21 @@ def estado():
             "antes": [fila(f) for f in reversed(base.lista(40)) if f["estado"] not in base.VIVAS]}
 
 
+def es_mia(puerto):
+    """¿La conexión es de este usuario? Los comandos no los tiene que ver otro de la misma PC."""
+    for linea in (leer("/proc/net/tcp") + leer("/proc/net/tcp6")).splitlines():
+        c = linea.split()
+        if c[1].endswith("0100007F:%04X" % puerto) and c[7].isdigit() and int(c[7]) in (0, os.getuid()):
+            return True
+    return False
+
+
 class Pedido(BaseHTTPRequestHandler):
+    timeout = 10        # las conexiones a medio hacer no se acumulan
+
     def do_GET(self):
+        if not es_mia(self.client_address[1]):
+            return self._dar(403, "text/plain", "Este panel es de otro usuario".encode())
         # Solo si se entró como localhost: así otra página no puede leer el panel.
         if self.headers.get("Host", "").rsplit(":", 1)[0] not in ("localhost", "127.0.0.1"):
             return self._dar(403, "text/plain", b"Entra por http://localhost")

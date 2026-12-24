@@ -40,7 +40,7 @@ def segundos(texto):
 
 def avisar(texto):
     color = sys.stderr.isatty()
-    print(("\033[2m▸ %s\033[0m" if color else "▸ %s") % texto, file=sys.stderr, flush=True)
+    print(("\033[2m▸ %s\033[0m" if color else "▸ %s") % config.sin_control(texto), file=sys.stderr, flush=True)
 
 
 def _puerto(texto):
@@ -58,9 +58,11 @@ def recursos(a, proy):
     con_gpu = str(gpu).lower() not in ("no", "0", "false")
     traer = [x.strip() for t in (a.traer or [p.get("traer", "")]) for x in t.split(",") if x.strip()]
     for t in traer:
-        copia.ruta_valida(re.sub(r"\{\w*\}", "x", t))
+        copia.ruta_valida(re.sub(r"\{partes?\}", "x", t))
     if a.traer and proy.subcarpeta != ".":      # lo que se escribe a mano es desde donde uno está
         traer = [os.path.join(proy.subcarpeta, t) for t in traer]
+    for t in traer:                             # mejor ahora que después de una hora de trabajo
+        copia.adentro(proy, proy.raiz / os.path.dirname(t))
     limite = a.limite or p.get("limite")
     if a.en:
         config.buscar_pc(a.en)
@@ -234,13 +236,20 @@ def c_partir(a):
             valores = [v.strip() for v in a.valores.split(",") if v.strip()]
         elif a.lista:
             crudo = sys.stdin.buffer.read() if a.lista == "-" else Path(a.lista).read_bytes()
-            valores = [v for v in os.fsdecode(crudo).splitlines() if v.strip()]
+            if b"\0" in crudo:
+                raise Error("--lista va con un valor por línea, y ahí hay bytes nulos. Con find: sin -print0.")
+            valores = [v for v in re.split(r"\r?\n", os.fsdecode(crudo)) if v.strip()]
         else:
             aca = proy.raiz / proy.subcarpeta
+            if ".." in a.archivos.split("/"):
+                raise Error("--archivos busca de esta carpeta para adentro. Ejemplo: 'videos/*.mp4'.")
             try:
                 valores = sorted(str(p.relative_to(aca)) for p in aca.glob(a.archivos))
             except (NotImplementedError, ValueError):
                 raise Error("--archivos busca dentro del proyecto. Ejemplo: 'videos/*.mp4'.")
+        if partir.entre_comillas(a.plantilla) and any(partir.citar(v) != v for v in valores):
+            raise Error("Sacale las comillas a {}: enjambre ya las pone. Dentro de bash -c '...', va así: "
+                        "bash -c '... \"$1\"' _ {}")
         nombres = [partir.legible(v) for v in valores]
         partes = [(x if len(x) < 31 else "…" + x[-29:], partir.rellenar(a.plantilla, valor=partir.citar(v)))
                   for x, v in zip(nombres, valores)]
@@ -291,6 +300,7 @@ def _duracion(f):
 
 
 def tabla(filas):
+    filas = [[config.sin_control(str(x)) for x in f] for f in filas]
     anchos = [max(len(str(f[i])) for f in filas) for i in range(len(filas[0]))]
     for f in filas:
         print("  ".join(str(x).ljust(w) for x, w in zip(f, anchos)).rstrip())
@@ -555,7 +565,11 @@ def main(argv=None):
     try:
         return a.f(a)
     except Error as e:
-        print("enjambre: %s" % e, file=sys.stderr)
+        print("enjambre: %s" % config.sin_control(str(e)), file=sys.stderr)
+        return 2
+    except UnicodeEncodeError as e:
+        print("enjambre: hay un nombre que no es UTF-8, y acá no lo puedo usar: %s"
+              % config.sin_control(os.fsencode(e.object).decode("utf-8", "replace"))[:300], file=sys.stderr)
         return 2
     except BrokenPipeError:         # enjambre cola | head
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())

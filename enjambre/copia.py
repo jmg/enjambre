@@ -146,27 +146,36 @@ for f,x in [(os.unlink,a) for a in archivos]+[(os.rmdir,c) for c in sorted(carpe
 
 def borrar_alla(pc, proy, n, archivos, carpetas):
     """Borra de la copia lo que se borró acá, y nada más."""
-    subprocess.run(ssh(pc) + [pc.ssh, "python3 -c %s %s" % (shlex.quote(BORRAR), shlex.quote(carpeta(proy, n)))],
+    subprocess.run(ssh(pc) + [pc.ssh, "python3 -I -c %s %s" % (shlex.quote(BORRAR), shlex.quote(carpeta(proy, n)))],
                    input=json.dumps([sorted(archivos), sorted(carpetas)]).encode() + b"\n",
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
 
 
-def ruta_valida(ruta):
-    if not re.fullmatch(r"[\w./*?@+=,#\[\] -]+", ruta) or ruta.startswith(("/", "-")) \
-            or ".." in ruta.split("/"):
-        raise Error("«%s» no sirve para traer: tiene que ser una ruta dentro del proyecto." % ruta)
+def ruta_valida(ruta, escrita=True):
+    """escrita: por la persona. Al traer, adelante puede ir la subcarpeta, que se llama como se llame."""
+    if escrita and (not re.fullmatch(r"[\w./*?@+=,#\[\] -]+", ruta) or ruta.startswith("-")) \
+            or ruta.startswith("/") or {"..", ".git"} & set(ruta.split("/")):
+        raise Error("«%s» no sirve para traer: tiene que ser una ruta dentro del proyecto, y no .git." % ruta)
     return ruta.rstrip("/")
+
+
+def adentro(proy, carpeta_):
+    """Un enlace, del repo o traído antes, no puede llevar lo que se trae a otro lado."""
+    real = carpeta_.resolve()
+    if proy.raiz not in (real, *real.parents):
+        raise Error("No traigo nada a %s: es un enlace que sale del proyecto." % carpeta_)
+    return carpeta_
 
 
 def traer(pc, proy, n, rutas, destino=None, cortar=None, avisar=None):
     """Trae rutas del proyecto. Nunca borra acá. Devuelve las que no estaban."""
     faltan = []
-    for ruta in map(ruta_valida, rutas):
+    for ruta in [ruta_valida(x, False) for x in rutas]:
         madre = os.path.dirname(ruta)
-        aca = (destino or proy.raiz) / madre
+        aca = adentro(proy, (destino or proy.raiz) / madre)
         aca.mkdir(parents=True, exist_ok=True)
         try:
-            codigo, _, error = _rsync(pc, ["%s:%s/%s" % (pc.ssh, carpeta(proy, n), ruta), "%s/" % aca],
+            codigo, _, error = _rsync(pc, ["--exclude=.git", "%s:%s/%s" % (pc.ssh, carpeta(proy, n), ruta), "%s/" % aca],
                                       cortar, avisar)
         except SinLugar:
             raise Error("No queda lugar en el disco de esta PC para traer «%s»." % ruta)
@@ -180,7 +189,7 @@ def traer(pc, proy, n, rutas, destino=None, cortar=None, avisar=None):
 def juntar(proy, rutas, destino):
     """Como traer(), para una parte que corrió en esta misma PC."""
     faltan = []
-    for ruta in map(ruta_valida, rutas):
+    for ruta in [ruta_valida(x, False) for x in rutas]:
         hay = [str(x) for x in proy.raiz.glob(ruta)]
         if not hay:
             faltan.append(ruta)
@@ -249,7 +258,7 @@ def preparacion(proy):
         pasos = [propio]
     if not pasos:
         return None, None
-    h = hashlib.sha256("\n".join(pasos).encode())
+    h = hashlib.sha256(os.fsencode("\n".join(pasos)))
     for a in archivos:
         h.update(a.read_bytes())
     return " && ".join(pasos), h.hexdigest()[:20]

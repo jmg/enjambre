@@ -34,7 +34,6 @@ ACTIVOS = os.path.join(BASE, "activos")
 TAREAS = os.path.join(BASE, "tareas")
 RESERVA = 262144            # disco apartado para poder avisar que se llenó
 TOPE = 8 << 30              # lo más que puede ocupar la salida de una tarea
-LARGO = 100000              # un comando más largo no entra como argumento de bash
 
 
 def reloj():
@@ -365,13 +364,11 @@ def manejar(tarea, donde):
         comando = ('command -v node >/dev/null 2>&1 || { n="${NVM_DIR:-$HOME/.nvm}/nvm.sh"; [ ! -s "$n" ] || . "$n"; }'
                    ' >/dev/null 2>&1; unset n\n' + comando)
     bash = ["-l"] if tarea.get("login") else []
-    if len(comando.encode("utf-8", "surrogateescape")) > LARGO:
-        orden = os.path.join(donde, "orden")
-        with open(orden, "w", encoding="utf-8", errors="surrogateescape") as f:
-            f.write(comando)
-        bash += [orden]
-    else:
-        bash += ["-c", comando]
+    # Va en un archivo privado: con ps lo vería cualquiera, y un comando largo no entra como argumento.
+    entorno["ENJAMBRE_ORDEN"] = os.path.join(donde, "orden")
+    with open(entorno["ENJAMBRE_ORDEN"], "w", encoding="utf-8", errors="surrogateescape") as f:
+        f.write(comando)
+    bash += ["-c", 'eval "$(<"$ENJAMBRE_ORDEN")"']
     # nice: el escritorio de quien usa la PC va primero. oom_score_adj: si falta
     # memoria, el kernel mata esta tarea y no el escritorio.
     arranque = 'echo 500 > /proc/self/oom_score_adj 2>/dev/null; n=$1; shift; exec nice -n "$n" bash "$@"'
