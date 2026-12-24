@@ -5,6 +5,7 @@ conectadas por un Wi-Fi simulado: demoras, señal que se va y conexiones que se 
 Usa la red común de Docker, sin crear ninguna. Uso: python3 tests/simular.py [filtro]
 """
 import asyncio
+import fcntl
 import hashlib
 import os
 import random
@@ -14,6 +15,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
 import traceback
@@ -506,7 +508,7 @@ def t_raro_disco_lleno_copiando():
     igual((cod, o), (0, "sim-d\n"), e)
     cod, o, e = c("correr", "--cpus", "1", "--en", "sim-e", "hostname")
     assert cod == 1 and "disco" in e, (cod, o, e)
-    igual(en_pc("e", "find ~/.enjambre/proyectos -size +1M"), "", "quedó ocupando el disco")
+    igual(en_pc("e", "find ~/enjambre-copias -size +1M"), "", "quedó ocupando el disco")
 
 
 def t_raro_cancelar_copiando():
@@ -857,7 +859,7 @@ def t_seguro_lo_que_vuelve():
 def t_seguro_no_se_ve_con_ps():
     c = Caso("ps", pcs="c", archivos={"x": "x"}, ajustes={"c": "antes = export TOKEN=DE-ANTES"})
     p = c.abrir("correr", "--cpus", "1", "CLAVE=DEL-COMANDO; [ $TOKEN = DE-ANTES ] && touch ya; sleep 4; echo $CLAVE")
-    hasta(lambda: en_pc("c", "find ~/.enjambre/proyectos -name ya"), 30, "que arranque")
+    hasta(lambda: en_pc("c", "find ~/enjambre-copias -name ya"), 30, "que arranque")
     ps = en_pc("c", "ps axww -o args || cat /proc/[0-9]*/cmdline | tr '\\0' ' '")
     o, e = p.communicate(timeout=60)
     igual((p.returncode, o), (0, b"DEL-COMANDO\n"), e)
@@ -878,6 +880,87 @@ def t_seguro_pc_que_contesta_mal():
         assert "sim-b" in o, (malo[:30], cod, o, e)
         cod, o, e = sin_traza(c, "correr", "--cpus", "1", "--memoria", "50M", "hostname")
         igual((cod, o), (0, "sim-b\n"), e)
+
+
+def t_copia_instala_donde_se_puede():
+    """Si en una PC no se puede instalar, sus partes van a la otra. Y lo que ve cada tarea de su carpeta."""
+    c = Caso("prepmal2", archivos={"x": "x", ".enjambre.ini": "[proyecto]\npreparar = echo g > generado; [ $(hostname) != sim-a ]"
+                                   " || { echo 'fatal: not a git repository' >&2; exit 9; }\n"}, ajustes={"a": "preferencia = 50\n"})
+    cod, o, e = c("partir", "--cpus", "1", "--memoria", "50M", "--partes", "8", "--todo", "cat generado; hostname; : {parte}")
+    igual((cod, o.count("| g\n"), o.count("| sim-b")), (0, 8, 8), o + e)
+    assert "incluir = .git" in o and "no se pudieron instalar" in o, o
+    cod, o, e = c("correr", "--cpus", "1", "--memoria", "50M", "cat generado; pwd; echo $COMPOSE_PROJECT_NAME")
+    igual(cod, 0, o + e)
+    generado, donde, compose = o.split()
+    assert generado == "g" and re.fullmatch(r"/home/dev/enjambre-copias/proyecto-prepmal2-\w+/c0/proyecto-prepmal2", donde), o
+    igual(compose, donde.split("/")[4] + "-c0")
+
+
+def t_copia_entorno_de_python():
+    """Falta python3-venv, se instala como pide el mensaje, y con solo un pyproject.toml anda."""
+    c = Caso("venv", pcs="c", archivos={
+        "pyproject.toml": "[build-system]\nrequires = ['setuptools']\nbuild-backend = 'setuptools.build_meta'\n[project]\n"
+        "name = 'cosa'\nversion = '1'\n[project.optional-dependencies]\ntest = ['iniconfig']\n",
+        "src/cosa/__init__.py": "X = 1\n", "test_cosa.py": "import cosa, iniconfig\ndef test_x():\n    assert cosa.X\n"})
+    mover = "mv /usr/lib/python3.*/ensurepip%s $(echo /usr/lib/python3.*/)ensurepip%s"
+    sh("docker", "exec", MARCA + "-c", "bash", "-c", mover % ("", ".no"))
+    try:
+        cod, o, e = c("correr", "--cpus", "1", "pytest -q")
+    finally:
+        sh("docker", "exec", MARCA + "-c", "bash", "-c", mover % (".no", ""))
+    assert cod == 1 and "python3-venv" in e, (cod, o, e)
+    for instala in (True, False):
+        cod, o, e = c("correr", "--cpus", "1", "pytest -q")
+        igual((cod, "1 passed" in o, "instalando" in e), (0, True, instala), o + e)
+
+
+def t_copia_disco_lleno_instalando():
+    c = Caso("prepllena", pcs="de", archivos={"x": "x", ".enjambre.ini": "[proyecto]\npreparar = head -c 60000000 /dev/zero > pesado\n"},
+             ajustes={"e": "preferencia = 50\n"})
+    cod, o, e = c("correr", "--cpus", "1", "--memoria", "50M", "hostname")
+    igual((cod, o), (0, "sim-d\n"), e)
+    assert "sim-e: se llenó el disco" in e, e
+    igual(en_pc("e", "find ~/enjambre-copias -name pesado"), "", "quedó ocupando el disco")
+
+
+def t_copia_irse_de_golpe():
+    """Con dos Ctrl-C seguidos, o si cierran la terminal, no queda un rsync borrando lo de la corrida siguiente."""
+    red = Wifi("d", mbs=2)
+    c = Caso("golpe", pcs="d", redes={"d": red})
+    (c.p / "pesado").write_bytes(os.urandom(60_000_000))
+    copias = lambda: en_pc("d", "pgrep -f '[r]sync.*proyecto-golpe'")     # noqa: E731
+    aca = lambda: subprocess.run(["pgrep", "-f", "rsync.*%s" % c.p], stdout=subprocess.PIPE).stdout     # noqa: E731
+    for terminal in (False, True):
+        ella, nuestra = os.openpty()
+        p = subprocess.Popen([str(RAIZ / "bin/enjambre"), "correr", "--cpus", "1", "true"], cwd=c.p, env=c.env, stdin=nuestra, stdout=nuestra,
+                             stderr=nuestra, start_new_session=True, preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))
+        os.close(nuestra)
+        antes = red.pasados
+        hasta(lambda: red.pasados > antes + 2e6 and copias() and aca(), que="copiar")
+        if terminal:
+            os.close(ella)
+        else:
+            p.send_signal(signal.SIGINT)
+            time.sleep(0.02)
+            p.send_signal(signal.SIGINT)
+        p.wait(con_carga(20))
+        igual(aca(), b"", "sigue copiando, terminal=%s" % terminal)
+        hasta(lambda: not copias(), 20, "que termine allá")
+
+
+def t_copia_con_ssh_que_avisa():
+    """Un aviso de ssh no es un error de rsync, y un archivo que rsync igual pudo reemplazar tampoco."""
+    c = Caso("avisa", pcs="a", archivos={"a": "1", "datos/pg/x": "1"}, ssh_extra="Host sim-*\n LogLevel INFO\n")
+    igual(c("correr", "--cpus", "1", "pwd > ~/donde-avisa")[0], 0)
+    sh("docker", "exec", MARCA + "-a", "bash", "-c", "cd $(cat ~dev/donde-avisa) && chown root a && chmod 600 a")
+    c.escribir("a", "22")
+    os.chmod(c.p / "datos/pg", 0)
+    try:
+        cod, o, e = c("correr", "--cpus", "1", "cat a")
+    finally:
+        os.chmod(c.p / "datos/pg", 0o755)
+    igual((cod, o), (0, "22"), e)
+    assert "no puedo leer y no copio: datos/pg" in e and "Permanently" not in e, e
 
 
 def t_zz_pc_apagada_y_congelada():

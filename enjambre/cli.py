@@ -62,7 +62,7 @@ def recursos(a, proy):
     if a.traer and proy.subcarpeta != ".":      # lo que se escribe a mano es desde donde uno está
         traer = [os.path.join(proy.subcarpeta, t) for t in traer]
     for t in traer:                             # mejor ahora que después de una hora de trabajo
-        copia.adentro(proy, proy.raiz / os.path.dirname(t))
+        copia.adentro(proy, proy.raiz, t)
     limite = a.limite or p.get("limite")
     if a.en:
         config.buscar_pc(a.en)
@@ -93,7 +93,10 @@ def al_cortar(evento):
         if evento.is_set():
             raise KeyboardInterrupt
         evento.set()
-        avisar("cortando...")
+        try:
+            avisar("cortando...")
+        except OSError:         # cerraron la terminal
+            pass
     for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(s, manejar)
 
@@ -469,7 +472,7 @@ def c_limpiar(a):
                 raise Error("Hay tareas de este proyecto corriendo: esperá a que terminen.")
         for pc in config.pcs():
             if not pc.local:
-                ruta = ".enjambre/proyectos/" + proy.clave
+                ruta = "%s/%s" % (copia.COPIAS, proy.clave)
                 r = subprocess.run(red.ssh(pc) + [pc.ssh, "rm -rf -- " + shlex.quote(ruta)], stdin=subprocess.DEVNULL)
                 print("%s: %s" % (pc.nombre, "borrada la copia de " + proy.raiz.name if r.returncode == 0 else "no se pudo"))
     return 0

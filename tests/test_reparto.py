@@ -1,14 +1,16 @@
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from enjambre import base, config, copia, partir, reparto
+from enjambre import base, config, copia, partir, red, reparto
 from enjambre.config import PC, Error
+from enjambre.ejecutar import Ejecutor
 
 
 def medida(cpus=12, uso=0.0, mem=32000, disp=28000, gpus=()):
@@ -172,8 +174,8 @@ class Carpeta(unittest.TestCase):
         for raiz in ('{"workspaces": ["web"]}', '{}'):
             self.poner("package.json", raiz)
             self.poner("package-lock.json", "{}")
-            comando = copia.preparacion(config.Proyecto(self.d))[0]
-            self.assertEqual("cd web" in comando, "workspaces" not in raiz)
+            carpetas = [x[0] for x in copia.preparacion(config.Proyecto(self.d))]
+            self.assertEqual(carpetas, ["."] if "workspaces" in raiz else [".", "web"])
 
     def test_nombres_que_no_son_utf8(self):
         self.assertEqual(partir.citar(os.fsdecode(b"a'\\\xf1")), "$'a\\047\\134\\361'")
@@ -186,9 +188,17 @@ class Carpeta(unittest.TestCase):
                 'rsync: %sopendir "/p/priv" failed: Permission denied (13)\n'
                 'rsync: %sopendir "/home/x/.enjambre/c0/pg" failed: Permission denied (13)\n'
                 'rsync error: some files/attrs were not transferred (code 23)' % (quien, quien), Path("/p")),
-                (["priv"], True, []))
+                (["priv"], [], True, []))
         grave = 'rsync: [receiver] mkstemp "/home/x/a.Xy" failed: Permission denied (13)'
-        self.assertEqual(copia.problemas(grave, Path("/p")), ([], False, [grave]))
+        self.assertEqual(copia.problemas(grave, Path("/p")), ([], [], False, [grave]))
+        self.assertEqual(copia.problemas(
+            '** WARNING: connection is not using a post-quantum key exchange algorithm.\nSolo personal autorizado\n'
+            'rsync: failed to open "/home/x/a", continuing: Permission denied (13)\n' + grave, Path("/p")), ([], [], False, [grave]))
+        self.assertEqual(copia.problemas(
+            'rsync: read errors mapping "/p/sub/b.js": No data available (61)\n'
+            'WARNING: sub/b.js failed verification -- update discarded (will try again).\n'
+            'rsync: [sender] send_files failed to open "/p/e": Too many levels of symbolic links (40)\n'
+            'ERROR: sub/b.js failed verification -- update discarded.', Path("/p")), ([], ["sub/b.js", "e"], False, []))
 
     def test_no_mas_partes_que_archivos(self):
         self.assertEqual(len(self.partes("vitest run", 50)[1]), 5)
@@ -206,12 +216,14 @@ class Carpeta(unittest.TestCase):
         self.poner("package-lock.json", "{}")
         self.poner("server/requirements.txt", "flask")
         p = config.Proyecto(self.d)
-        comando, huella = copia.preparacion(p)
-        self.assertIn("npm ci", comando)
-        self.assertIn("cd server", comando)
+        raiz, server = copia.preparacion(p)
+        self.assertIn("npm ci", raiz[1])
+        self.assertIn("cd server", server[1])
         self.poner("server/requirements.txt", "django")
-        self.assertNotEqual(copia.preparacion(p)[1], huella)
-        self.assertEqual(copia.preparacion(config.Proyecto(self.d, ".", {"preparar": "no"})), (None, None))
+        raiz2, server2 = copia.preparacion(p)
+        self.assertEqual((raiz2, server2[:2]), (raiz, server[:2]))
+        self.assertNotEqual(server2[2], server[2])
+        self.assertEqual(copia.preparacion(config.Proyecto(self.d, ".", {"preparar": "no"})), [])
 
     def test_proyecto(self):
         (self.d / "p/.git").mkdir(parents=True)
@@ -265,6 +277,243 @@ class Textos(unittest.TestCase):
         self.assertEqual(partir.rango("1-10", 4), [(1, 4), (5, 8), (9, 10)])
         with self.assertRaises(Error):
             partir.rango("9-2", 1)
+
+
+class Copia(unittest.TestCase):
+    """Con rsync y bash de verdad. La otra PC es una carpeta, y ssh, un guion que corre todo ahí."""
+
+    def setUp(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.d, self.dichos = Path(t.name).resolve(), []
+        for x in ("casa", "bin", "mi proyecto"):
+            (self.d / x).mkdir()
+        self.programa("ssh", 'while [ "$1" != pc ]; do shift; done; shift; cd "$D/casa"; exec bash -c "$*"')
+        # Arma entornos de mentira. Sin python3-venv los deja a medias, como el de verdad.
+        self.programa("python3", """[ "$1" != -V ] || { cat "$D/version"; exit; }
+[ "$1 $2 $3" = "-m venv --clear" ] || exit 9
+rm -rf "$4"; mkdir -p "$4/bin"; echo armado >> "$D/hechos"; printf '#!/bin/sh' > "$4/bin/python"; chmod +x "$4/bin/python"
+[ -e "$D/con-venv" ] || exit 1
+cat > "$4/bin/pip" <<'X'
+#!/bin/sh
+echo pip >> "$D/hechos"; [ -s "${0%/*}/python" ] && echo hola > "${0%/*}/../paquete"
+X
+chmod +x "$4/bin/pip" """)
+        self.programa("npm", 'echo "npm ${PWD##*/}" >> "$D/hechos"; [ ! -e no-instala ]')
+        (self.d / "version").write_text("Python 3.12.3\n")
+        (self.d / "con-venv").touch()
+        self.pc, self.aca = PC("pc", "pc"), self.d / "mi proyecto"
+        self.alla = self.d / "casa" / copia.carpeta(self.proy(), 0)
+        for parche in (mock.patch.object(copia, "ssh", lambda pc: [str(self.d / "bin/ssh")]), mock.patch.dict(
+                os.environ, D=str(self.d), PATH="%s:%s" % (self.d / "bin", os.environ["PATH"]))):
+            parche.start()
+            self.addCleanup(parche.stop)
+
+    def programa(self, nombre, texto):
+        (self.d / "bin" / nombre).write_text("#!/bin/bash\n" + texto)
+        (self.d / "bin" / nombre).chmod(0o755)
+
+    def poner(self, ruta, texto=""):
+        (self.aca / ruta).parent.mkdir(parents=True, exist_ok=True)
+        (self.aca / ruta).write_text(texto)
+
+    def en_alla(self, orden):
+        return subprocess.run(["bash", "-c", orden], cwd=str(self.alla), check=True, stdout=subprocess.PIPE, text=True).stdout
+
+    def proy(self, sub=".", **opciones):
+        return config.Proyecto(self.aca, sub, opciones)
+
+    def llevar(self, **k):
+        return copia.llevar(self.pc, self.proy(), 0, avisar=self.dichos.append, **k)
+
+    def traer(self, *rutas, **k):
+        return copia.traer(self.pc, self.proy(), 0, rutas, avisar=self.dichos.append, **k)
+
+    def preparar(self, sub=".", **opciones):
+        """Copia, prepara y devuelve (código, lo que se instaló)."""
+        proy = self.proy(sub, **opciones)
+        copia.llevar(self.pc, proy, 0)
+        (self.d / "hechos").write_text("")
+        r = subprocess.run(["bash", "-c", copia.comando_preparar(proy, copia.preparacion(proy))], cwd=str(self.alla),
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.salida = r.stdout
+        return r.returncode, (self.d / "hechos").read_text().split("\n")[:-1]
+
+    def test_a_la_vista_y_con_su_nombre(self):
+        self.poner("a", "1")
+        self.llevar()
+        self.assertEqual((self.alla.name, self.alla.parent.name), ("mi-proyecto", "c0"))
+        self.assertEqual((self.alla / "a").read_text(), "1")
+        self.assertFalse([x for x in self.alla.relative_to(self.d / "casa").parts if x.startswith(".")])
+        self.assertEqual((self.d / "casa/enjambre-copias").stat().st_mode & 0o777, 0o700)
+
+    def test_el_entorno_se_rehace_si_no_quedo_entero(self):
+        self.poner("requirements.txt", "x")
+        (self.d / "con-venv").unlink()
+        self.assertEqual(self.preparar(), (1, ["armado"]))          # falta python3-venv, o se cortó la luz
+        (self.d / "con-venv").touch()
+        self.assertEqual(self.preparar(), (0, ["armado", "pip"]))
+        self.assertEqual(self.preparar(), (0, []))
+        self.poner("requirements.txt", "x y")                        # un cambio común no empieza de cero
+        self.assertEqual(self.preparar(), (0, ["pip"]))
+        self.en_alla("truncate -s0 ../listo-????????; find .venv -type f -exec truncate -s0 {} +")
+        self.assertEqual(self.preparar(), (0, ["armado", "pip"]))    # se cortó la luz apenas terminó
+        self.assertEqual(self.en_alla("cat .venv/paquete"), "hola\n")
+        (self.d / "version").write_text("Python 3.14.0\n")           # subió de Ubuntu
+        self.assertEqual(self.preparar(), (0, ["armado", "pip"]))
+        self.assertEqual(self.preparar(), (0, []))
+        copia.borrar_copia(self.pc, self.proy(), 0)                  # como dice el mensaje
+        self.assertFalse(self.alla.parent.exists())
+        self.assertEqual(self.preparar(), (0, ["armado", "pip"]))
+
+    def test_lo_que_genero_la_instalacion_sigue_ahi(self):
+        self.poner("de-aca", "original")
+        self.poner("borrado", "1")
+        orden = ("echo x >> ../veces; mkdir -p logs sub/dist datos; echo g > 'sub/dist/con espacio'; echo g > gana; echo g > .env.x;"
+                 " echo tocado > de-aca; echo tocado > borrado; echo pesado > datos/x; ln -s nada enlace")
+        listar = "find . ! -name . | LC_ALL=C sort; cat de-aca gana"
+        k = dict(preparar=orden, excluir="datos", incluir=".env.x")
+        self.assertEqual(self.preparar(**k)[0], 0)
+        self.poner("gana", "de acá")
+        (self.aca / "borrado").unlink()
+        self.assertEqual(self.preparar(**k)[0], 0)
+        quedo = self.en_alla(listar)
+        self.assertEqual(quedo.split("\n"), ["./.env.x", "./datos", "./datos/x", "./de-aca", "./enlace", "./gana", "./logs", "./sub",
+                                              "./sub/dist", "./sub/dist/con espacio", "originalde acá"])
+        self.assertEqual(self.preparar(**k)[0], 0)
+        self.assertEqual((self.en_alla(listar), self.en_alla("cat ../veces")), (quedo, "x\n"))
+        self.assertNotIn("datos", self.en_alla("tar -tf ../listo-*.tar"))      # no se borra: guardarlo sería tenerlo dos veces
+
+    def test_preparar_que_falla(self):
+        self.assertEqual(self.preparar(preparar="cd /; echo ROTO; exit 7"), (7, []))
+        self.assertIn("ROTO", self.salida)
+        self.assertEqual(self.preparar(preparar="exit 7")[0], 7)
+
+    def test_una_vecina_que_no_instala_no_molesta(self):
+        for x in ("client", "server", "apps/api"):
+            self.poner(x + "/package-lock.json", "{}")
+        self.poner("client/no-instala")
+        self.assertEqual(self.preparar(), (1, ["npm client"]))
+        self.assertEqual(self.preparar("server"), (0, ["npm server"]))
+        self.assertEqual(self.preparar("apps/api"), (0, ["npm api"]))
+        self.assertEqual(self.preparar("server"), (0, []))
+        (self.aca / "client/no-instala").unlink()
+        self.assertEqual(self.preparar(), (0, ["npm client"]))
+
+    def test_que_instala(self):
+        self.poner("pyproject.toml", '[project]\nname = "x"\n[project.optional-dependencies]\ntest = [\n  "a",\n]\ndocs = ["b"]\n'
+                   '[dependency-groups]\ndev = ["c"]\n[tool.x]\ntests = 1\n')
+        self.assertIn("pip install -q --disable-pip-version-check -e '.[test]' --group dev pytest", copia.preparacion(self.proy())[0][1])
+        self.poner("pyproject.toml", "[tool.ruff]\nline-length = 100\n")
+        self.assertEqual(copia.preparacion(self.proy()), [])
+        self.poner("requirements/tests.txt", "a")
+        self.poner("requirements/requirements.txt", "a")
+        (carpeta, comando, _), = copia.preparacion(self.proy())
+        self.assertEqual(carpeta, ".")
+        self.assertIn("-r requirements/requirements.txt -r requirements/tests.txt", comando)
+        for archivo, texto, espero in (("web/yarn.lock", "# yarn lockfile v1\n", "yarn install --frozen-lockfile"),
+                                       ("web/yarn.lock", "x:\n\n__metadata:\n  version: 8\n", "yarn install --immutable"),
+                                       ("web/pnpm-lock.yaml", "", "pnpm install --frozen-lockfile")):
+            self.poner(archivo, texto)
+            comando = copia.preparacion(self.proy())[1][1]
+            self.assertIn("corepack@latest " + espero, comando)
+            self.assertTrue(comando.endswith("--install-directory node_modules/.bin " + espero.split()[0]), comando)
+
+    def test_traer_cada_uno_a_su_lugar(self):
+        self.poner("paquetes/c/x")
+        self.llevar()
+        self.en_alla("for p in a b; do mkdir -p paquetes/$p/dist; echo $p > paquetes/$p/dist/i; done; "
+                     "mkdir -p .git/hooks; echo MALO > .git/hooks/pre")
+        self.assertEqual(self.traer("./paquetes/*/dist/", "nada/*", "*/hooks"), ["nada/*", "*/hooks"])
+        self.assertEqual([(self.aca / "paquetes" / p / "dist/i").read_text() for p in "ab"], ["a\n", "b\n"])
+        self.assertEqual(sorted(os.listdir(str(self.aca))), ["paquetes"])
+        self.assertEqual(copia.juntar(self.proy(), ["paquetes/*/dist", "nada", "."], self.aca / "enjambre-resultados/1"), ["nada"])
+        self.assertEqual((self.aca / "enjambre-resultados/1/paquetes/b/dist/i").read_text(), "b\n")
+        self.assertFalse((self.aca / "enjambre-resultados/1/enjambre-resultados").exists())
+        # Ni con un comodín se sale por un enlace, aunque apunte a algo que no existe.
+        for destino in (self.d, self.d / "no-existe"):
+            (self.aca / "paquetes/z").symlink_to(destino)
+            self.assertRaises(Error, self.traer, "paquetes/*/dist")
+            (self.aca / "paquetes/z").unlink()
+
+    def test_traer_no_pisa_lo_mas_nuevo(self):
+        self.poner("sal/1", "vieja")
+        self.poner("sal/2", "vieja")
+        for x in "12":
+            os.utime(str(self.aca / "sal" / x), (1e9, 1e9))
+        self.llevar()
+        self.en_alla("echo nueva > sal/1")
+        self.poner("sal/2", "de otra parte")
+        self.assertEqual(self.traer("sal"), [])
+        self.assertEqual([(self.aca / "sal" / x).read_text() for x in "12"], ["nueva\n", "de otra parte"])
+        self.assertEqual(self.dichos, [])
+        self.programa("date", "echo rsync-hora:1000")                # el reloj de allá atrasa
+        self.traer("sal")
+        self.assertIn("el reloj de pc", self.dichos[0])
+
+    def test_dos_cambios_en_el_mismo_segundo(self):
+        for texto, hora in (("1", 10 ** 18 + 10 ** 8), ("2", 10 ** 18 + 9 * 10 ** 8)):
+            self.poner("a", texto)
+            os.utime(str(self.aca / "a"), ns=(hora, hora))
+            self.llevar()
+            self.assertEqual((self.alla / "a").read_text(), texto)
+
+    def test_dice_lo_que_viajo(self):
+        datos = os.urandom(3000000)
+        (self.aca / "a").write_bytes(datos)
+        self.assertGreaterEqual(self.llevar(), 3000000)
+        (self.aca / "a").write_bytes(datos[:-9] + b"x" * 9)
+        self.assertLess(self.llevar(), 100000)
+
+    def test_lo_que_no_es_un_corte(self):
+        """Aunque rsync salga con 12, como en un corte."""
+        for dice, espero in (("bash: line 1: rsync: command not found", "falta rsync"),
+                             ("mkdir: cannot create directory ‘enjambre-copias’: No space left on device", "lugar")):
+            self.programa("ssh", "echo '%s' >&2; exit 12" % dice)
+            with self.assertRaisesRegex(red.SinLugar, espero):
+                self.llevar()
+        self.assertEqual(self.dichos, [])
+
+    def test_se_rehace_justo_mientras_se_copia(self):
+        self.poner("a", "1")
+        falla = 'n=$(cat "$D/n" 2>/dev/null); echo $((n+1)) > "$D/n"; [ ${n:-0} -ge %d ] || {{ echo "rsync: read errors mapping ' \
+                '\\"$D/mi proyecto/a\\": No data available (61)" >&2; exit 23; }}\nexec /usr/bin/rsync "$@"'
+        for veces, aviso in ((1, []), (2, ["cambiaba mientras lo copiaba, y allá puede faltar o quedar viejo: a"])):
+            self.programa("rsync", falla.replace("{{", "{").replace("}}", "}") % veces)
+            (self.d / "n").write_text("0")
+            self.llevar()
+            self.assertEqual(self.dichos, aviso)
+
+    def test_al_irse_no_queda_copiando(self):
+        """Con dos Ctrl-C, KeyboardInterrupt sale de cualquier lado; con --vivo, copia un hilo suelto."""
+        self.programa("rsync", 'echo $$ > "$D/pid"; exec sleep 60')
+
+        def cortar():
+            if (self.d / "pid").exists() and (self.d / "pid").read_text():
+                raise KeyboardInterrupt
+        self.assertRaises(KeyboardInterrupt, self.llevar, cortar=cortar)
+        hilo = "import threading,time,os\nfrom enjambre import config,copia\ncopia.ssh = lambda pc: ['x']\n" \
+               "threading.Thread(target=copia.llevar,daemon=True,args=(config.PC('pc','pc'),config.Proyecto(config.Path(%r)),0)).start()\n" \
+               "while not (os.path.exists(%r) and open(%r).read()): time.sleep(.05)" % (str(self.aca), *[str(self.d / "pid2")] * 2)
+        pid = int((self.d / "pid").read_text())
+        self.programa("rsync", 'echo $$ > "$D/pid2"; exec sleep 60')
+        subprocess.run([sys.executable, "-c", hilo], cwd=str(Path(__file__).parents[1]), check=True)
+        fin = time.time() + 10
+        while time.time() < fin and any(base.inicio_de(p) for p in (pid, int((self.d / "pid2").read_text()))):
+            time.sleep(0.05)
+        self.assertEqual([base.inicio_de(p) for p in (pid, int((self.d / "pid2").read_text()))], ["", ""])
+
+    def test_compose_no_se_mezcla(self):
+        t = {"id": 1, "uid": "u", "intentos": 1, "cpus": 1, "memoria": 1, "gpu": 0, "opciones": {}}
+        nombres = []
+        for carpeta in ("Mi.Tienda", "_blog", "ñ"):
+            e = Ejecutor(1, config.Proyecto(self.d / carpeta))
+            e._c = {"n": 0}
+            nombres.append(e._spec(t, self.pc, "x", "y")["env"]["COMPOSE_PROJECT_NAME"])
+            self.assertRegex(nombres[-1], r"^[a-z0-9][a-z0-9_-]*-c0$")
+            e._c = None
+            self.assertNotIn("COMPOSE_PROJECT_NAME", e._spec(t, self.pc, "x", "y")["env"])
+        self.assertEqual(len(set(nombres)), 3)
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@
 Si la PC se cae en el medio, la manda a otra."""
 import json
 import os
+import re
 import socket
 import subprocess
 import threading
@@ -106,11 +107,16 @@ class Ejecutor:
             time.sleep(0.5)
 
     def _spec(self, t, pc, dir_, comando, uid=None):
+        env = {"ENJAMBRE": "1", "ENJAMBRE_PC": pc.nombre, "ENJAMBRE_TAREA": str(t["id"])}
+        if self._c:
+            # Compose usa el nombre de la carpeta, y ese lo pueden compartir dos copias y un proyecto de esa PC.
+            env["COMPOSE_PROJECT_NAME"] = re.sub(r"[^a-z0-9_-]", "-", (
+                "%s-c%d" % (self.proy.clave, self._c["n"])).lower()).lstrip("_-")
+            env.update(COREPACK_ENABLE_AUTO_PIN="0", COREPACK_ENABLE_DOWNLOAD_PROMPT="0")
         return {"uid": uid or base.uid_alla(t), "dir": dir_, "cmd": comando, "cpus": t["cpus"],
                 "memoria": t["memoria"], "gpu": bool(t["gpu"]), "limite": t["opciones"].get("limite"),
                 "login": not pc.local, "antes": pc.antes, "quien": socket.gethostname(),
-                "nombre": self.proy.raiz.name, "env": {
-                    "ENJAMBRE": "1", "ENJAMBRE_PC": pc.nombre, "ENJAMBRE_TAREA": str(t["id"])}}
+                "nombre": self.proy.raiz.name, "env": env}
 
     def _medida(self, m):
         base.poner(self.id, usada=m["usada"], pico=max(m["pico"], base.tarea(self.id)["pico"]))
@@ -138,11 +144,11 @@ class Ejecutor:
         inicio = time.monotonic()
         bytes_ = copia.llevar(pc, self.proy, c["n"], self.cortar, self.avisar)
         self.avisar("copiado: %.1f MB nuevos en %.1f s" % (bytes_ / 1e6, time.monotonic() - inicio))
-        comando, huella = copia.preparacion(self.proy)
-        if comando and t["opciones"].get("preparar", True):
+        pasos = copia.preparacion(self.proy) if t["opciones"].get("preparar", True) else []
+        if pasos:
             base.poner(self.id, estado="preparando")
             spec = self._spec(t, pc, copia.carpeta(self.proy, c["n"]),
-                              copia.comando_preparar(comando, huella), base.uid_alla(t, True))
+                              copia.comando_preparar(self.proy, pasos), base.uid_alla(t, True))
             spec["limite"] = 1800
             cola = []
 
@@ -158,9 +164,15 @@ class Ejecutor:
             if fin["motivo"] == "sin contacto":
                 raise red.Perdida("se cortó la conexión")
             if fin["codigo"]:
-                self.mostrar("e", b"".join(cola)[-3000:])
-                raise Error("No se pudieron instalar las dependencias en %s (código %s)."
-                            % (pc.nombre, fin["codigo"]))
+                texto = b"".join(cola)
+                self.mostrar("e", texto[-3000:])
+                if re.search(rb"not a git repository|without the \.git folder", texto):
+                    self.avisar("esta copia no lleva .git. Si hace falta: incluir = .git en .enjambre.ini")
+                m = red.medidas([pc], fresca=0)[0].get(pc.nombre)
+                if b"No space left on device" in texto or m and m["disco_libre"] < 50:
+                    copia.borrar_copia(pc, self.proy, c["n"])
+                    raise red.SinLugar("se llenó el disco al instalar las dependencias")
+                raise red.SinLugar("no se pudieron instalar las dependencias (código %s)" % fin["codigo"])
         c["lista"] = True
 
     def _intento(self, pc, t):
@@ -291,9 +303,10 @@ class Ejecutor:
                 except red.Perdida as e:
                     if self.cortar():
                         raise Cancelada
-                    self.grupo.perder(pc, self._c)
                     o = t["opciones"]
-                    if isinstance(e, red.SinLugar):
+                    if not isinstance(e, red.SinLugar):     # así, las demás del grupo ni lo intentan ahí
+                        self.grupo.perder(pc, self._c)
+                    else:
                         self.avisar("%s: %s" % (pc.nombre, e))
                         o["excluir"] = sorted(set(o.get("excluir", [])) | {pc.nombre})
                         if o.get("en") or not reparto.permitidas(base.pedido(t), pcs()):
