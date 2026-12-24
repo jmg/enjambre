@@ -166,6 +166,9 @@ class Caso:
         elif ssh_extra:
             (self.dir / "ssh").write_text(ssh_extra + (TMP / "ssh").read_text())
         self.env = {**os.environ, "ENJAMBRE_CONFIG": str(cfg), "ENJAMBRE_DATOS": str(self.dir / "datos")}
+        if local:                                   # que no use el ~/.enjambre de quien prueba
+            (self.dir / "casa").mkdir()
+            self.env["HOME"] = str(self.dir / "casa")
         for ruta, texto in (archivos or {}).items():
             self.escribir(ruta, texto)
 
@@ -197,8 +200,7 @@ class CasoDatos(Caso):
         with open(self.dir / "cfg/config.ini", "a") as f:
             f.write("preferencia = 50\n")       # la de esta PC: que ir a la del disco no sea casualidad
         self.abajo, self.disco = self.dir / "casa/datos", "/home/dev/disco-" + nombre
-        self.abajo.parent.mkdir()
-        self.env = {**{x: self.env[x] for x in ("ENJAMBRE_CONFIG", "ENJAMBRE_DATOS")}, "HOME": str(self.abajo.parent)}
+        self.env = {x: self.env[x] for x in ("ENJAMBRE_CONFIG", "ENJAMBRE_DATOS", "HOME")}
         en_pc(pcs[0], "mkdir -p %s; echo hola > %s/saludo" % (self.disco, self.disco))
         self.carpeta = "sim-%s:%s" % (pcs[0], self.disco)
         with JEFE:
