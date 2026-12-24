@@ -1,5 +1,7 @@
+import errno
 import json
 import os
+import re
 import subprocess
 import tempfile
 import time
@@ -7,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from enjambre import base, config, copia, datos, partir, reparto
+from enjambre import base, cli, config, copia, datos, partir, reparto
 from enjambre.config import PC, Error
 
 
@@ -140,17 +142,38 @@ class Datos(unittest.TestCase):
         config.poner_datos("a", "/mis datos", "m1", False)
         self.assertEqual([(p.nombre, p.datos, p.datos_id) for p in config.pcs(True)],
                          [("aca", "", ""), ("a", "/mis datos", "m1"), ("b", "", "")])
-        linea = "ana@a:%s %s/datos fuse.sshfs %s,nosuid,user_id=1000 0 0\n"
+        linea = "ana@a:%s/. %s/datos fuse.sshfs %s,nosuid,user_id=1000 0 0\n"
         for origen, modo, espero in (("/mis\\040datos", "rw", str(self.d / "datos")), ("/mis\\040datos", "ro", ""), ("/otra", "rw", "")):
             (self.d / "montajes").write_text("proc /proc proc rw 0 0\n" + linea % (origen, self.d, modo))
             self.assertEqual(config.pcs()[0].datos, espero)
 
     def test_orden_sshfs(self):
         orden = datos.orden_sshfs(PC("a", "ana@a", ["-o", "Ciphers=x,y"], tolerancia=60, datos="/mis datos"), "/p")
-        self.assertEqual(orden[:3], ["sshfs", "ana@a:/mis datos", "/p"])
-        self.assertIn("ssh_command=ssh -o ServerAliveInterval=10 -o ServerAliveCountMax=6 ", orden[4])
+        self.assertEqual(orden[:3], ["sshfs", "ana@a:/mis datos/.", "/p"])
         self.assertIn("Ciphers=x\\,y", orden[4])
         self.assertRaises(Error, datos.orden_sshfs, PC("a", "a", ["-F", "/mi carpeta/ssh"], datos="/d"), "/p")
+        for tolerancia in (10, 17, 90, 300):       # un corte de esa duración: TCP puede volver recién al doble
+            orden = datos.orden_sshfs(PC("a", "a", tolerancia=tolerancia, datos="/d"), "/p")[4]
+            cada, veces = map(int, re.search("ssh -o ServerAliveInterval=(\\d+) -o ServerAliveCountMax=(\\d+) ", orden).groups())
+            self.assertGreater(cada * (veces + 1), 2 * tolerancia + 1)
+
+    def test_consejos_sin_peligro(self):
+        """Sobre una carpeta que ya existe nunca se aconseja cambiarle el dueño."""
+        for codigo, va, no_va in ((errno.ENOENT, "$USER /etc'", "compartida"), (errno.EACCES, "$USER /etc/compartida'", "/etc'"),
+                                  (errno.ENOTDIR, "ser una carpeta", "sudo"), (errno.ENOSPC, "lugar", "sudo")):
+            with mock.patch.object(datos, "mirar", side_effect=OSError(codigo, "no")), self.assertRaises(Error) as e:
+                datos._alla(PC("a", "a", datos="/etc"), "marca")
+            self.assertIn(va, str(e.exception))
+            self.assertNotIn(no_va, str(e.exception))
+
+    def test_comando_con_opciones_perdidas(self):
+        for partes in (["./una.sh", "--datos-escribir"], ["make", "test", "--una-vez"], ["./una.sh", "--datos", "/x"]):
+            with self.assertRaises(Error) as e:
+                cli.comando_de(partes)
+            self.assertIn("-- " + " ".join(partes), str(e.exception))
+            self.assertEqual(cli.comando_de(["--", *partes]), " ".join(partes))
+        self.assertEqual(cli.comando_de(["./una.sh --datos"]), "./una.sh --datos")
+        self.assertEqual(cli.comando_de(["npm", "test", "--", "--silent"]), "npm test -- --silent")
 
     def test_no_toca_una_carpeta_con_cosas(self):
         (self.d / "datos").mkdir(0o755)

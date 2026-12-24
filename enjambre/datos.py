@@ -16,7 +16,7 @@ import subprocess
 import sys
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import replace
 
 from . import config, red
@@ -87,13 +87,19 @@ def _alla(pc, nueva=""):
     except red.Perdida as e:
         raise Error("%s no contesta: %s.%s" % (pc.nombre, e, (
             " Lo que esté usando ~/datos espera hasta %d s y después recibe un error. Cuando vuelva, anda sola."
-            % pc.tolerancia) if config.montaje() else ""))
+            % _aguanta(pc)) if config.montaje() else ""))
     except OSError as e:
         if not nueva:
             return "", 0, 0
-        ruta = shlex.quote(pc.datos)
-        raise Error("No puedo usar %s de %s (%s). Se arregla con: ssh -t %s %s" % (pc.datos, pc.nombre, e.strerror, pc.ssh, (
-            shlex.quote("sudo mkdir -p %s && sudo chown $USER %s" % (ruta, ruta)))))
+
+        def crear(ruta):
+            return "ssh -t %s %s" % (pc.ssh, shlex.quote("sudo install -d -o $USER " + shlex.quote(ruta)))
+        raise Error("No puedo usar %s de %s (%s). %s" % (pc.datos, pc.nombre, e.strerror, {
+            errno.ENOENT: "¿Está montado el disco en esa PC? Si está, y falta la carpeta: " + crear(pc.datos),
+            errno.ENOTDIR: "Tiene que ser una carpeta.",
+            errno.ENOSPC: "Hacé un poco de lugar: hay que dejarle una marca.",
+        }.get(e.errno, "Hay que dejarle una marca, también para solo leer. Elegí una carpeta tuya, o hacé una ahí: "
+                       + crear(os.path.join(pc.datos, "compartida")))))
 
 
 def _es_la_de_siempre(pc, marca):
@@ -125,16 +131,25 @@ def _aca():
     return None
 
 
+def _aguanta(pc):
+    """s sin noticias tras los que ssh da por perdida la conexión, y los programas reciben un error. TCP reintenta
+    cada vez más espaciado: de un corte de N s puede volver recién a los 2N. Por eso es más que dos tolerancias."""
+    return 13 * -(-pc.tolerancia // 6)
+
+
 def orden_sshfs(pc, punto):
     # Con la espera de red.ssh (15 s) se pierde lo que se estaba escribiendo. ssh se queda con la primera que lee.
-    orden = ["ssh", "-o", "ServerAliveInterval=%d" % max(2, pc.tolerancia // 6), "-o", "ServerAliveCountMax=6",
+    orden = ["ssh", "-o", "ServerAliveInterval=%d" % (_aguanta(pc) // 13), "-o", "ServerAliveCountMax=12",
              *red.ssh(pc)[1:]]
     for x in orden:
         if re.search(r"\s", x):
             raise Error("sshfs no acepta espacios en opciones_ssh, y «%s» tiene. Pasalo a ~/.ssh/config." % x)
     escapada = " ".join(orden).replace("\\", "\\\\").replace(",", "\\,")
-    return ["sshfs", "%s:%s" % (pc.ssh, pc.datos), str(punto), "-o", "reconnect,idmap=user%s,ssh_command=%s" % (
-        ",ro" if pc.datos_solo_leer else "", escapada)]
+    # De fábrica recuerda 20 s los tamaños y las listas: se leería cortado un archivo que recién creció allá. Sin
+    # recordar nada (dir_cache=no), listar 2000 archivos por Wi-Fi pasa de 0,2 a 14 s.
+    return ["sshfs", config.origen(pc), str(punto), "-o",
+            "reconnect,idmap=user,cache_timeout=1,cache_dir_timeout=0,attr_timeout=0%s,ssh_command=%s" % (
+                ",ro" if pc.datos_solo_leer else "", escapada)]
 
 
 def _montar(pc):
@@ -142,6 +157,8 @@ def _montar(pc):
     if os.path.lexists(punto) and (punto.is_symlink() or not punto.is_dir() or os.listdir(punto)):
         raise Error("Ya tenés algo tuyo en %s y no lo toco. Para dejarle el lugar: mv ~/datos ~/datos-viejo" % punto)
     orden = orden_sshfs(pc, punto)
+    for x in (signal.SIGHUP, signal.SIGTERM):       # si cierran la terminal en el medio, que igual la bloquee
+        signal.signal(x, lambda *_: sys.exit(130))
     punto.mkdir(exist_ok=True)
     abajo = os.open(punto, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -174,14 +191,25 @@ def _desmontar(como):
 
 
 def compartir(nombre, ruta, solo_leer=False):
-    """Anota qué carpeta es. Devuelve si le tuvo que poner la marca."""
+    """Anota qué carpeta es y la monta. Si no puede, queda la que había.
+    Devuelve si le tuvo que poner la marca, y lo de montar()."""
     pc = config.buscar_pc(nombre)
     if pc.local:
         raise Error("%s es esta PC. Poné la que tiene el disco: enjambre datos OTRA:%s" % (nombre, ruta))
     nueva, ruta = uuid.uuid4().hex, os.path.normpath(ruta)
+    if ruta != ruta.strip():
+        raise Error("El nombre de esa carpeta termina en espacio, y así no la puedo anotar. Cambiáselo en %s." % nombre)
     marca = _alla(replace(pc, datos=ruta), nueva)[0]
+    antes = [p for p in config.pcs(todas=True) if p.datos_id and (p.nombre, p.datos) != (nombre, ruta)]
     config.poner_datos(nombre, ruta, marca, solo_leer)
-    return marca == nueva
+    try:
+        return marca == nueva, montar()
+    except Error:
+        for p in antes:
+            config.poner_datos(p.nombre, p.datos, p.datos_id, p.datos_solo_leer)
+            with suppress(Error):
+                montar()
+        raise
 
 
 def montar():
@@ -190,15 +218,24 @@ def montar():
     if not shutil.which("sshfs"):
         raise Error("Falta sshfs en esta PC: sudo apt install sshfs")
     with _candado():
-        _es_la_de_siempre(pc, _alla(pc)[0])
-        hay = config.montaje()
+        marca, hay = _alla(pc)[0], config.montaje()
+        try:
+            _es_la_de_siempre(pc, marca)
+        except Error as e:
+            if not hay:
+                raise
+            try:
+                paso = _soltar()        # si no, lo que se escriba va a otro disco
+            except Error as uso:
+                paso = str(uso)
+            raise Error("%s\n%s" % (e, paso))
         if hay and not config.es_de(pc, hay):
             _soltar()
             hay = None
         visto = _aca() if hay else False
         if visto is None:
             raise Error("%s contesta, pero ~/datos todavía no: está retomando la conexión. Probá de nuevo en un rato "
-                        "(hasta %d s) o soltala: enjambre datos soltar" % (pc.nombre, pc.tolerancia))
+                        "(hasta %d s) o soltala: enjambre datos soltar" % (pc.nombre, _aguanta(pc)))
         if hay and not visto:
             _desmontar("-uz")
         return (pc, *(visto or _montar(pc))[1:])
@@ -285,7 +322,7 @@ class Testigo:
             self.p.stdin.write(b"\n")
         except OSError:
             return False
-        return self._bien(self.pc.tolerancia + ESPERA, cortar)
+        return self._bien(_aguanta(self.pc) + ESPERA, cortar)
 
     def soltar(self):
         self.p.kill()               # sin esperarlo: puede estar trabado

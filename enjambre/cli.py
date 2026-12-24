@@ -94,6 +94,11 @@ def recursos(a, proy):
 def comando_de(partes):
     if partes and partes[0] == "--":
         partes = partes[1:]
+    else:           # sin comillas, o de una palabra, lo que sigue es del comando. Estas no se pueden perder callado
+        for x in partes[1:]:
+            if x in ("--datos", "--datos-escribir", "--una-vez"):
+                raise Error("%s va antes del comando: %s %s\nSi es una opción del comando, poné -- adelante: -- %s"
+                            % (x, x, shlex.join(p for p in partes if p != x), shlex.join(partes)))
     if not "".join(partes).strip():
         raise Error("Falta el comando.")
     return partes[0] if len(partes) == 1 else shlex.join(partes)
@@ -393,11 +398,13 @@ def c_datos(a):
         m = re.fullmatch(r"([^:/]+):(/[^\x00-\x1f]*)", a.carpeta)
         if not m:
             raise Error("Va la PC y la ruta completa de allá. Ejemplo: enjambre datos notebook:/datos")
-        if datos.compartir(*m.groups(), a.solo_leer):
+        marque, (pc, libre, total) = datos.compartir(*m.groups(), a.solo_leer)
+        if marque:
             print("Le dejé una marca a la carpeta, para no confundirla con otra: %s/.enjambre-datos" % m.group(2).rstrip("/"))
     elif a.solo_leer:
         raise Error("--solo-leer va con la carpeta. Ejemplo: enjambre datos notebook:/datos --solo-leer")
-    pc, libre, total = datos.montar()
+    else:
+        pc, libre, total = datos.montar()
     print("%s de %s está en ~/datos%s. Quedan %.1f de %.1f GB." % (
         pc.datos, pc.nombre, ", solo para leer" if pc.datos_solo_leer else "", libre / 1e9, total / 1e9))
     if a.carpeta and os.path.dirname(pc.datos) == "/" and not os.path.lexists(pc.datos):

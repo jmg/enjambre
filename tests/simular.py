@@ -934,7 +934,9 @@ def t_datos_ida_y_vuelta():
         cod, o, e = sin_traza(c, *args)
         assert cod == 2 and "La primera vez: enjambre datos" in e, (cod, o, e)
     cod, o, e = sin_traza(c, "datos", "sim-a:/no/existe")
-    assert cod == 2 and "sudo mkdir" in e, (cod, o, e)
+    assert cod == 2 and "sudo install" in e, (cod, o, e)
+    cod, o, e = sin_traza(c, "datos", c.carpeta + "/fin ")
+    assert cod == 2 and "termina en espacio" in e, (cod, o, e)
     c.compartir()
     igual(c.aca("cat ~/datos/saludo; echo chau > ~/datos/vuelta"), "hola\n")
     igual(en_pc("a", "cat %s/vuelta" % c.disco), "chau")
@@ -956,6 +958,58 @@ with open(os.path.expanduser('~/datos/registro'), 'w') as f:
     for i in range(int(sys.argv[1])):
         f.write('%d\\n' % i); f.flush(); os.fsync(f.fileno()); print(i, flush=True); time.sleep(.05)
 print('ENTERO')"""
+
+
+def t_datos_recien_escrito():
+    """Lo que otra tarea acaba de escribir allá se lee entero, aunque acá se haya mirado hace un segundo."""
+    c = CasoDatos("recien")
+    c.compartir()
+    igual(c.aca("ls ~/datos; cat ~/datos/saludo; stat -c %s ~/datos/saludo"), "saludo\nhola\n5\n")
+    en_pc("a", "seq 1 100000 >> {0}/saludo; touch {0}/nuevo".format(c.disco))
+    igual(c.aca("wc -c < ~/datos/saludo; sleep 1; ls ~/datos"), "588900\nnuevo\nsaludo\n")
+
+
+def t_datos_cambiar_de_carpeta():
+    """Una que allá es un enlace anda. Si la nueva no se puede montar, queda la que había."""
+    c = CasoDatos("cambiar")
+    c.compartir()
+    en_pc("a", "ln -s {0} {0}-enlace; mkdir {0}-rota".format(c.disco))
+    (c.dir / "sshfs").write_text('#!/bin/bash\ncase "$1" in *-rota*) echo se rompió >&2; exit 1;; esac\nexec /usr/bin/sshfs "$@"\n')
+    (c.dir / "sshfs").chmod(0o755)
+    c.env["PATH"] = "%s:/usr/local/bin:/usr/bin:/bin" % c.dir
+    cod, o, e = sin_traza(c, "datos", c.carpeta + "-rota")
+    assert cod == 2 and "se rompió" in e, (cod, o, e)
+    igual(c.aca("cat ~/datos/saludo"), "hola\n")
+    cod, o, e = c("datos")
+    assert cod == 0 and c.disco + " de sim-a" in o, (cod, o, e)
+    cod, o, e = c("datos", c.carpeta + "-enlace")
+    igual((cod, c.aca("cat ~/datos/saludo")), (0, "hola\n"), e)
+    igual(c("correr", "--datos", "--en", "aca", "--cpus", "1", "--memoria", "50M", "cat $DATOS/saludo")[:2], (0, "hola\n"))
+
+
+def t_datos_cierran_la_terminal():
+    """Mientras monta, ~/datos deja escribir: si lo cortan justo ahí, no puede quedar así."""
+    c = CasoDatos("terminal")
+    c.compartir()
+    igual(c("datos", "soltar")[0], 0)
+    (c.dir / "ssh-lento").mkdir()
+    (c.dir / "ssh-lento/ssh").write_text(
+        '#!/bin/bash\ncase " $* " in *" sftp "*) touch %s/conecta; until [ -e %s/sigue ]; do sleep .1; done;; esac\n'
+        'exec /usr/bin/ssh "$@"\n' % (c.dir, c.dir))
+    (c.dir / "ssh-lento/ssh").chmod(0o755)
+    c.env["PATH"] = "%s/ssh-lento:/usr/local/bin:/usr/bin:/bin" % c.dir
+    for corte in ("HUP", "TERM"):
+        p = c.lanzar("bash", "-c", "echo $$; exec %s/bin/enjambre datos" % RAIZ)
+        pid = p.stdout.readline().decode().strip()
+        hasta((c.dir / "conecta").exists, que="empezar a montar")
+        c.aca("kill -%s %s" % (corte, pid))
+        p.communicate(timeout=60)
+        igual(c.abajo.stat().st_mode & 0o777, 0o500, corte)
+        no_se_puede_escribir(c)
+        (c.dir / "conecta").unlink()
+    (c.dir / "sigue").touch()
+    igual(c("datos")[0], 0)
+    igual(c.aca("cat ~/datos/saludo"), "hola\n")
 
 
 def t_datos_corte_corto():
@@ -1045,8 +1099,16 @@ def t_datos_disco_sin_montar():
     """Como un arranque sin el pool: la carpeta está, vacía y en el disco del sistema."""
     c = CasoDatos("sinmontar")
     c.compartir()
-    igual(c("datos", "soltar")[0], 0)
     en_pc("a", "mv {0} {0}.pool; mkdir {0}".format(c.disco))
+    p = c.lanzar("bash", "-c", "cd ~/datos; echo ya; exec sleep 8766")
+    p.stdout.readline()
+    cod, o, e = sin_traza(c, "datos")                       # ya estaba montada: tampoco sirve
+    assert cod == 2 and "¿Está montado el disco" in e and "en uso: sleep" in e, (cod, o, e)
+    c.aca("pkill -f 'sleep 8766'")
+    p.communicate(timeout=20)
+    cod, o, e = sin_traza(c, "datos")
+    assert cod == 2 and "¿Está montado el disco" in e and "Soltada" in e, (cod, o, e)
+    no_se_puede_escribir(c)
     for args in (["datos"], ["correr", "--cpus", "1", "--memoria", "50M", "--datos-escribir", "touch $DATOS/corrio"]):
         cod, o, e = sin_traza(c, *args)
         assert cod in (1, 2) and "¿Está montado el disco" in e, (args, cod, o, e)
@@ -1100,6 +1162,19 @@ def t_datos_se_corta_en_el_medio():
         o, e = o.decode(), e.decode()
         assert p.returncode == 0 and "FIN-aca" in o and o.endswith("hola\nFIN-sim-a\n") and "se cortó" in e, (que, p.returncode, o, e)
         igual(c("datos")[0], 0)
+
+
+def t_datos_proyecto_adentro():
+    """Un proyecto que está en ~/datos depende de la carpeta aunque no lo diga."""
+    c = CasoDatos("adentro")
+    c.compartir()
+    p = c.lanzar("bash", "-c", "mkdir ~/datos/p; cd ~/datos/p; touch Makefile f1 f2; exec %s/bin/enjambre correr --en aca --cpus 1 "
+                 "--memoria 50M 'touch ../ya; until [ -e %s/sigue ]; do sleep .1; done; ls f* 2>/dev/null | wc -l'" % (RAIZ, c.dir))
+    hasta(lambda: en_pc("a", "ls %s/ya" % c.disco), que="arrancar")
+    c.matar("sshfs")
+    (c.dir / "sigue").touch()
+    o, e = p.communicate(timeout=100)
+    assert p.returncode and "se cortó" in e.decode(), (p.returncode, o, e)
 
 
 def t_datos_se_pierde_la_del_disco():

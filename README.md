@@ -110,18 +110,27 @@ enjambre correr 'python3 entrenar.py $DATOS/fotos' --datos --traer modelo    # l
 enjambre correr './ordenar.sh $DATOS' --datos-escribir    # la modifica: solo en la PC del disco, y nunca se repite
 ```
 
-**Si se corta la conexión,** los programas esperan y siguen, sin perder nada. Si no vuelve en 90 segundos reciben un
-error, y lo que no llegó a guardarse se pierde. Nada se escribe en tu disco por error: sin la otra PC, `~/datos` no
-deja escribir. Una tarea a la que se le cortó la carpeta se repite, aunque haya terminado bien.
+**Si se corta la conexión** hasta 90 segundos, los programas esperan y siguen, sin perder nada. Pueden tardar en seguir
+tanto como duró el corte. Si no vuelve, a los 3 minutos reciben un error y lo que no llegó a guardarse se pierde. Si la
+otra PC se apaga o se reinicia, pasa lo mismo con los archivos que estaban abiertos. Sin la otra PC, `~/datos` no deja
+escribir, para que nada quede en tu disco por error. Una tarea a la que se le cortó la carpeta se repite, aunque haya
+terminado bien.
 
-**Si el disco no está montado,** enjambre se da cuenta y no la usa. Reconoce la carpeta por una marca que le deja,
-`.enjambre-datos`.
+**Si el disco no está montado en la otra PC,** enjambre no la usa. Reconoce la carpeta por una marca que le deja,
+`.enjambre-datos`, y la mira antes de cada tarea. Si el disco se suelta después de montarla acá, tus programas no se
+enteran: `enjambre datos` lo avisa y la desmonta.
 
 Para que se monte sola al iniciar sesión, sumá esto a las aplicaciones de inicio:
 `sh -c 'until ~/.local/bin/enjambre datos; do sleep 10; done'`
 
 No sirve para bases de datos, para un repositorio git que usan las dos PCs ni para carpetas de Docker. Con miles de
 archivos chicos es lenta: ahí conviene `--en` con la PC del disco. Compartirla no es tener una copia de respaldo.
+
+- **Enlaces simbólicos:** los sigue la PC que los abre. Si uno apunta a `/tmp/x`, desde acá lee y escribe el `/tmp/x` de
+  tu disco. Las versiones nuevas de sshfs no siguen esos ni los que tienen `..`. Si tus datos los usan, corré todo con
+  `--en` y la PC del disco.
+- **Disco lleno:** `cp` da error, pero un `echo algo > archivo` puede terminar bien y dejarlo vacío.
+- **Escribir de a pedacitos** muchos MB a veces se frena. Es más rápido escribir en tu disco y después copiar con `cp`.
 
 ## Si se corta el Wi-Fi
 
@@ -167,8 +176,8 @@ Opciones de las tareas:
 | `--una-vez` | No repetirla si se pierde la PC |
 | `--datos`, `--datos-escribir` | Usa la carpeta compartida: la lee o la modifica |
 
-Con el comando entre comillas, las opciones van antes o después. Sin comillas van antes, porque lo que sigue es parte
-del comando: `enjambre correr --en notebook make test`.
+Con el comando entre comillas, las opciones van antes o después. Sin comillas, o si es una sola palabra, van antes,
+porque lo que sigue es parte del comando: `enjambre correr --en notebook make test`.
 
 ## Qué se copia
 

@@ -143,9 +143,14 @@ def montaje():
     return hay
 
 
+def origen(pc):
+    """La carpeta de esa PC, para sshfs. Con «/.» anda también si allá es un enlace a otra."""
+    return "%s:%s" % (pc.ssh, os.path.join(pc.datos, "."))
+
+
 def es_de(pc, hay):
     """¿Lo montado es la carpeta de esa PC, y como se pidió?"""
-    return bool(hay) and hay[:2] == ("%s:%s" % (pc.ssh, pc.datos), "fuse.sshfs") and ("ro" in hay[2]) == pc.datos_solo_leer
+    return bool(hay) and hay[:2] == (origen(pc), "fuse.sshfs") and ("ro" in hay[2]) == pc.datos_solo_leer
 
 
 def disco():

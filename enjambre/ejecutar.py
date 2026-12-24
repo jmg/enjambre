@@ -183,7 +183,7 @@ class Ejecutor:
                           if dir_ else "", t["comando"])
         spec["path"] = copia.caminos(self.proy, dir_) if dir_ else []
         testigo = None
-        if o.get("datos") and pc.local:
+        if pc.local and (o.get("datos") or pc.datos and (str(self.proy.raiz) + "/").startswith(pc.datos + "/")):
             testigo = datos.Testigo()
         elif o.get("datos"):
             datos.comprobar(pc, self.cortar, self.avisar)
