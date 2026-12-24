@@ -1108,6 +1108,19 @@ def t_ia_vuelve_sin_recargar():
         igual((cod, json.loads(texto)["pid"], len(c.notas("f", "arranca"))), (200, antes, 1))
 
 
+def t_ia_corte_largo():
+    """Más que la tolerancia: allá se apaga solo, y cuando la PC aparece se vuelve a prender."""
+    red = Wifi("f")
+    with ia("largo", pcs="f", redes={"f": red}, tolerancia=10) as c:
+        c.prender(listas=["sim-f"])
+        red.mudo = True
+        hasta(lambda: not en_pc("f", "pgrep -f 'llama-server.*largo'"), 30, "que se apague solo")
+        hasta(lambda: "se perdió sim-f" in c.dicho(), 40, "que la dé por perdida")
+        red.volver()
+        hasta(lambda: c.dicho().count("sim-f: listo") == 2, 90, "que se vuelva a prender")
+        igual((c.pedir(charla("x"))[0], len(c.notas("f", "arranca")), c.dicho().count("copio")), (200, 2, 1))
+
+
 def t_ia_ninguna_lista():
     with ia("nunca", pcs="f", tolerancia=10) as c:
         c.prender()
@@ -1199,6 +1212,10 @@ def t_ia_modelo_de_ollama():
         c.prender("de-ollama:7b", "--en", "sim-f,sim-g", listas=["sim-f", "sim-g"])
         assert "traigo el modelo de sim-g" in c.dicho() and "sim-f: copio" in c.dicho(), c.dicho()
         igual(en_pc("g", foto), antes, "tocó la carpeta de Ollama")
+        en_pc("g", "chmod 0 ~/.ollama/models/manifests")
+        o, e = c("ia")[1:]
+        en_pc("g", "chmod 755 ~/.ollama/models/manifests")
+        assert "sim-g: en /home/dev/.ollama/models hay modelos que tu usuario no puede leer" in e, o + e
         assert re.search(r"de-ollama:7b +1 MB +.*sim-f", c("ia")[1])
 
 

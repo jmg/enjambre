@@ -59,10 +59,14 @@ def de_ollama(carpeta):
 
 
 def buscar(ruta):
-    halladas, sin_permiso = [], []
+    halladas, sin_permiso = [], set()
     for carpeta in carpetas_de_ollama():
-        if os.path.isdir(carpeta) and not os.access(os.path.join(carpeta, "manifests"), os.R_OK | os.X_OK):
-            sin_permiso.append(carpeta)
+        try:
+            os.listdir(os.path.join(carpeta, "manifests"))
+        except PermissionError:
+            sin_permiso.add(carpeta)
+        except OSError:
+            continue
         halladas += de_ollama(carpeta)
     halladas += [(None, x) for x in glob.glob(os.path.join(CARPETA, "modelos", "*", "*.gguf"))]
     modelos = []
@@ -70,7 +74,7 @@ def buscar(ruta):
         try:
             modelos.append(ficha(archivo, nombre))
         except PermissionError:
-            sin_permiso.append(archivo)
+            sin_permiso.add(os.path.dirname(archivo))
         except (OSError, ValueError):
             pass
     pedido = None
@@ -84,7 +88,7 @@ def buscar(ruta):
         except ValueError as e:
             pedido = {"error": str(e)}
     return {"casa": os.path.expanduser("~"), "arquitectura": os.uname().machine, "libc": os.confstr("CS_GNU_LIBC_VERSION"),
-            "modelos": modelos, "sin_permiso": sin_permiso, "pedido": pedido}
+            "modelos": modelos, "sin_permiso": sorted(sin_permiso), "pedido": pedido}
 
 
 def prendidos():

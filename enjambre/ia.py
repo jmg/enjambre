@@ -321,8 +321,8 @@ def servir(texto, nombres, puerto, cpus, memoria, extra):
     malas = PROPIAS & {x.split("=")[0] for x in extra}
     if malas:
         raise Error("«%s» lo maneja enjambre. El puerto de acá se cambia con --puerto, antes de --." % min(malas))
-    activas, esta = config.pcs(), _esta()
-    for n in nombres or []:
+    activas, esta, en_pc = config.pcs(), _esta(), partir_ruta(texto)
+    for n in nombres + ([en_pc[0].nombre] if en_pc else []):
         if config.buscar_pc(n).nombre not in [p.nombre for p in activas]:
             raise Error("%s está en pausa. Para usarla: enjambre pc activar %s" % (n, n))
     if len(os.fsencode("%s/%s" % (CARPETA, "x" * 27))) > LARGO_SOCKET:
@@ -330,7 +330,6 @@ def servir(texto, nombres, puerto, cpus, memoria, extra):
     CARPETA.mkdir(parents=True, exist_ok=True)
     os.chmod(CARPETA.parent, 0o700)
 
-    en_pc = partir_ruta(texto)
     if en_pc:
         rutas = {en_pc[0].nombre: en_pc[1]}
     else:
@@ -363,7 +362,8 @@ def servir(texto, nombres, puerto, cpus, memoria, extra):
             else:
                 van.append(pc)
     if not van:
-        raise Error("Ninguna PC puede con ese modelo.")
+        raise Error("Ninguna PC puede con ese modelo." if any(p.nombre in quiere for p in activas) else
+                    "Ese modelo está solo en %s, que no recibe tareas. Para copiarlo a otra: --en PC" % ", ".join(quiere))
 
     listo = threading.Event()
 
@@ -397,7 +397,7 @@ def servir(texto, nombres, puerto, cpus, memoria, extra):
             if que.startswith("corriendo en"):
                 que = "cargando el modelo"
             if que not in ("cancelada", "vuelve a la cola"):
-                avisar(que if pc.nombre in que else "%s: %s" % (pc.nombre, que))
+                avisar(que if re.search(r"\b%s\b" % re.escape(pc.nombre), que) else "%s: %s" % (pc.nombre, que))
         s = Servidor(id_, proy, copias, replica, hallado[pc.nombre]["casa"],
                      ["--alias", alias, "-t", str(hilos), *OPCIONES.split(), *extra], decir)
         s.cancelar = cancelar
@@ -413,7 +413,7 @@ def servir(texto, nombres, puerto, cpus, memoria, extra):
                 decir(x)
             decir("se cerró (código %s). Todo lo que dijo: enjambre ver %d" % (codigos[-1], id_))
 
-    hilos = [threading.Thread(target=una, args=(pc,)) for pc in van]
+    hilos = [threading.Thread(target=una, args=(pc,), daemon=True) for pc in van]
     for h in hilos:
         h.start()
     try:
@@ -439,7 +439,8 @@ def listar():
                 if x not in lista:
                     lista.append(x)
         for x in d["sin_permiso"]:
-            avisar("%s: hay modelos en %s, pero sin permiso para leerlos. sudo chmod -R o+rX %s" % (pc, x, x))
+            avisar("%s: en %s hay modelos que tu usuario no puede leer. Suele alcanzar con esto, y volver a entrar: "
+                   "sudo usermod -aG ollama $USER" % (pc, x))
     for pc, e in {**errores, **mudas}.items():
         avisar("%s no contesta: %s" % (pc, e))
     if filas:
