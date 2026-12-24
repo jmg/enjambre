@@ -230,7 +230,7 @@ Por PC, en `~/.config/enjambre/config.ini`:
 
 ```bash
 python3 -m unittest tests/test_reparto.py    # rápidas
-python3 tests/simular.py                     # 6 PCs y un Wi-Fi con cortes, simulados con Docker: 2 minutos
+python3 tests/simular.py                     # 6 PCs y un Wi-Fi con cortes, simulados con Docker: unos minutos
 python3 tests/caos.py 200                    # 200 segundos de cortes y PCs congeladas al azar
 ```
 
