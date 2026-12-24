@@ -96,6 +96,11 @@ class Wifi:
         self.mudo = self.cortado = False
 
 
+def con_carga(segundos):
+    """Los límites están pensados para una PC tranquila."""
+    return segundos * max(1, os.getloadavg()[0] / HILOS)
+
+
 def sh(*a, **k):
     return subprocess.run(a, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=True, **k).stdout.strip()
 
@@ -178,7 +183,7 @@ class Caso:
     def __call__(self, *args, limite=100):
         p = self.abrir(*args)
         try:
-            o, e = p.communicate(timeout=limite)
+            o, e = p.communicate(timeout=con_carga(limite))
         except subprocess.TimeoutExpired:
             p.kill()
             raise AssertionError("se colgó: %s\n%s" % (args, p.communicate()))
@@ -190,7 +195,7 @@ def igual(a, b, extra=""):
 
 
 def hasta(f, limite=60, que=""):
-    fin = time.time() + limite
+    fin = time.time() + con_carga(limite)
     while time.time() < fin:
         r = f()
         if r:
@@ -651,7 +656,7 @@ def t_raro_veinte_a_la_vez():
 
 def t_raro_sesenta_partes():
     c = Caso("sesenta", archivos={"x": "x"})
-    cod, o, e = c("partir", "--cpus", "1", "--memoria", "20M", "--partes", "60", "--todo", "echo P{parte}", limite=300)
+    cod, o, e = c("partir", "--cpus", "1", "--memoria", "20M", "--partes", "60", "--todo", "echo P{parte}")
     igual(cod, 0, o[-800:] + e)
     igual(sorted(int(x) for x in re.findall(r"\| P(\d+)", o)), list(range(1, 61)))
 
