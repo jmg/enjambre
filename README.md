@@ -196,3 +196,7 @@ python3 tests/simular.py                     # 5 PCs y un Wi-Fi con cortes, simu
 
 La simulación usa SSH de verdad y prueba cortes de señal, PCs que se apagan, discos llenos y cancelaciones. Las
 capturas de esta página son de esas PCs simuladas.
+
+## Licencia
+
+[MIT](LICENSE)
