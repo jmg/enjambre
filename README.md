@@ -102,9 +102,8 @@ enjambre ia notebook:/datos/modelo.gguf    # uno que está en otra: corre solo a
 Abre un chat en `http://localhost:8378` y una API como la de OpenAI en `http://localhost:8378/v1`, sin clave. Ctrl-C lo
 apaga en todas.
 
-Cada PC corre el modelo entero y los pedidos se reparten: van a la que terminaría antes, y una conversación vuelve a la
-misma. **No acelera una sola conversación.** Sirve para tener varias a la vez, procesar muchos textos o sacar la IA de la PC
-que estás usando.
+Cada PC corre el modelo entero, y cada pedido va a la que lo terminaría antes. **No acelera una sola conversación:** sirve
+para tener varias a la vez, procesar muchos textos o sacar la IA de la PC que estás usando.
 
 - **El programa es [llama.cpp](https://github.com/ggml-org/llama.cpp).** Se baja una vez (29 MB, siempre la misma versión, y se
   comprueba que no haya cambiado) y se copia a `~/.enjambre/ia`. Usa la placa si hay, y si no, el procesador. Pide Ubuntu
