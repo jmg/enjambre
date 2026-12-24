@@ -90,6 +90,39 @@ enjambre cola
 enjambre ver 12 -f
 ```
 
+## Una carpeta compartida
+
+Para usar desde esta PC un disco grande que está en otra:
+
+```bash
+sudo apt install sshfs                  # solo en esta PC, una vez
+enjambre datos notebook:/datos          # la primera vez; con --solo-leer no se puede modificar desde acá
+```
+
+Queda en `~/datos`. Después alcanza con `enjambre datos`: la monta si hace falta y dice cuánto lugar queda.
+`enjambre datos soltar` la desmonta.
+
+**Tareas que la usan.** Van a la PC que tiene el disco. Si está ocupada, corren en la tuya por la red. El comando
+recibe la ruta de cada PC en `$DATOS`. Va con comillas simples, para que no lo reemplace tu terminal.
+
+```bash
+enjambre correr 'python3 entrenar.py $DATOS/fotos' --datos --traer modelo    # la lee
+enjambre correr './ordenar.sh $DATOS' --datos-escribir    # la modifica: solo en la PC del disco, y nunca se repite
+```
+
+**Si se corta la conexión,** los programas esperan y siguen, sin perder nada. Si no vuelve en 90 segundos reciben un
+error, y lo que no llegó a guardarse se pierde. Nada se escribe en tu disco por error: sin la otra PC, `~/datos` no
+deja escribir. Una tarea a la que se le cortó la carpeta se repite, aunque haya terminado bien.
+
+**Si el disco no está montado,** enjambre se da cuenta y no la usa. Reconoce la carpeta por una marca que le deja,
+`.enjambre-datos`.
+
+Para que se monte sola al iniciar sesión, sumá esto a las aplicaciones de inicio:
+`sh -c 'until ~/.local/bin/enjambre datos; do sleep 10; done'`
+
+No sirve para bases de datos, para un repositorio git que usan las dos PCs ni para carpetas de Docker. Con miles de
+archivos chicos es lenta: ahí conviene `--en` con la PC del disco. Compartirla no es tener una copia de respaldo.
+
 ## Si se corta el Wi-Fi
 
 ![La conexión se corta en medio de una tarea y la salida sigue sin perder nada](docs/wifi.png)
@@ -118,6 +151,7 @@ quedó sola corta lo suyo, así nunca corre en las dos a la vez.
 | `enjambre encolar "…"` | Lo deja en la cola y vuelve |
 | `enjambre cola`, `ver N`, `cancelar N` | La cola |
 | `enjambre estado`, `enjambre panel` | Cómo está cada PC |
+| `enjambre datos PC:/ruta`, `datos`, `datos soltar` | Una carpeta de otra PC, en `~/datos` |
 | `enjambre pc lista`, `agregar`, `probar`, `pausar`, `activar`, `quitar` | Las PCs |
 | `enjambre limpiar` | Borra las tareas viejas. Con `--copias`, también la copia de este proyecto en las otras PCs |
 
@@ -131,6 +165,7 @@ Opciones de las tareas:
 | `--limite 10m` | La corta si se pasa |
 | `--prioridad 5` | Más alto, antes |
 | `--una-vez` | No repetirla si se pierde la PC |
+| `--datos`, `--datos-escribir` | Usa la carpeta compartida: la lee o la modifica |
 
 Con el comando entre comillas, las opciones van antes o después. Sin comillas van antes, porque lo que sigue es parte
 del comando: `enjambre correr --en notebook make test`.
@@ -156,6 +191,7 @@ cpus = 6
 memoria = 4G
 traer = coverage
 limite = 20m
+datos = leer
 ```
 
 `preparar` reemplaza a la instalación automática (`preparar = no` no instala nada). `incluir` copia lo que se saltea.
@@ -194,7 +230,7 @@ Por PC, en `~/.config/enjambre/config.ini`:
 
 ```bash
 python3 -m unittest tests/test_reparto.py    # rápidas
-python3 tests/simular.py                     # 5 PCs y un Wi-Fi con cortes, simulados con Docker: 2 minutos
+python3 tests/simular.py                     # 6 PCs y un Wi-Fi con cortes, simulados con Docker: 2 minutos
 python3 tests/caos.py 200                    # 200 segundos de cortes y PCs congeladas al azar
 ```
 

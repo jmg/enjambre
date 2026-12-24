@@ -13,7 +13,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import VERSION, base, config, copia, partir, red
+from . import VERSION, base, config, copia, partir, red, reparto
 from .config import Error
 from .ejecutar import Ejecutor, desde_base
 
@@ -26,6 +26,7 @@ AYUDA = """Reparte trabajo entre tus PCs.
   enjambre blender x.blend --cuadros 1-250
   enjambre encolar "cmd"                  lo deja en la cola y vuelve
   enjambre cola | ver N | cancelar N
+  enjambre datos PC:/ruta                 esa carpeta, compartida: se ve en ~/datos
   enjambre panel                          panel en el navegador
   enjambre pc agregar NOMBRE              suma una PC (por SSH)
 """
@@ -72,8 +73,19 @@ def recursos(a, proy):
         raise Error("«cpus» tiene que ser un número.")
     if cpus < 1:
         raise Error("«cpus» tiene que ser 1 o más.")
+    datos = "escribir" if a.datos_escribir else "leer" if a.datos else p.get("datos", "no").strip()
+    if datos not in ("no", "leer", "escribir"):
+        raise Error("«datos» en %s puede ser leer, escribir o no." % config.ARCHIVO_PROYECTO)
+    if datos != "no":
+        del_disco = config.disco()
+        porque = a.en and reparto.sin_datos({"datos": datos}, config.buscar_pc(a.en))
+        if porque:
+            raise Error("%s %s. El disco está en %s." % (a.en, porque, del_disco.nombre))
+        if datos == "escribir" and not del_disco.activa:
+            raise Error("%s tiene el disco y está en pausa: enjambre pc activar %s" % ((del_disco.nombre,) * 2))
     opciones = {"en": a.en, "traer": traer, "limite": segundos(limite) if limite else None,
-                "preparar": not a.sin_preparar, "reintentos": 0 if a.una_vez else 2,
+                "preparar": not a.sin_preparar, "reintentos": 0 if a.una_vez or datos == "escribir" else 2,
+                "datos": datos if datos != "no" else None,
                 "gpu_memoria": config.megas(gpu) if con_gpu and re.match(r"\d", str(gpu)) else 0}
     return dict(cpus=cpus, memoria=config.megas(a.memoria or p.get("memoria", "2G")), gpu=con_gpu,
                 prioridad=a.prioridad), opciones
@@ -372,6 +384,27 @@ def c_estado(a):
     return 0
 
 
+def c_datos(a):
+    from . import datos
+    if a.carpeta == "soltar":
+        print(datos.soltar())
+        return 0
+    if a.carpeta:
+        m = re.fullmatch(r"([^:/]+):(/[^\x00-\x1f]*)", a.carpeta)
+        if not m:
+            raise Error("Va la PC y la ruta completa de allá. Ejemplo: enjambre datos notebook:/datos")
+        if datos.compartir(*m.groups(), a.solo_leer):
+            print("Le dejé una marca a la carpeta, para no confundirla con otra: %s/.enjambre-datos" % m.group(2).rstrip("/"))
+    elif a.solo_leer:
+        raise Error("--solo-leer va con la carpeta. Ejemplo: enjambre datos notebook:/datos --solo-leer")
+    pc, libre, total = datos.montar()
+    print("%s de %s está en ~/datos%s. Quedan %.1f de %.1f GB." % (
+        pc.datos, pc.nombre, ", solo para leer" if pc.datos_solo_leer else "", libre / 1e9, total / 1e9))
+    if a.carpeta and os.path.dirname(pc.datos) == "/" and not os.path.lexists(pc.datos):
+        print("Opcional, para que la ruta sea la misma en las dos: sudo ln -s ~/datos %s" % shlex.quote(pc.datos))
+    return 0
+
+
 def c_panel(a):
     from .panel import servir
     servir(a.puerto)
@@ -489,6 +522,8 @@ def armar():
         q.add_argument("--limite", metavar="10m", help="la corta si se pasa")
         q.add_argument("--prioridad", type=int, default=0, help="más alto, antes (0)")
         q.add_argument("--una-vez", action="store_true", help="no repetirla en otra PC si se cae la primera")
+        q.add_argument("--datos", action="store_true", help="lee la carpeta compartida: está en $DATOS")
+        q.add_argument("--datos-escribir", action="store_true", help="la modifica: solo en la PC del disco y una vez")
         q.add_argument("--sin-preparar", action="store_true", help="no instalar dependencias")
         q.add_argument("--raiz", help="carpeta que se copia (la del proyecto)")
 
@@ -543,6 +578,10 @@ def armar():
     q = s.add_parser("panel", help="panel en el navegador")
     q.add_argument("--puerto", type=int, default=8377)
     q.set_defaults(f=c_panel)
+    q = s.add_parser("datos", help="una carpeta de otra PC, a la vista en ~/datos")
+    q.add_argument("carpeta", nargs="?", metavar="PC:/ruta | soltar", help="la primera vez, cuál es; o soltarla")
+    q.add_argument("--solo-leer", action="store_true", help="desde acá no se puede modificar")
+    q.set_defaults(f=c_datos)
     q = s.add_parser("pc", help="las PCs")
     q.add_argument("accion", choices=["lista", "agregar", "probar", "pausar", "activar", "quitar"])
     q.add_argument("nombre", nargs="?")

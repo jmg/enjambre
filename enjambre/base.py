@@ -106,7 +106,7 @@ def pedido(f):
     o = json.loads(f["opciones"]) if isinstance(f["opciones"], str) else f["opciones"]
     return {"uid": f["uid"], "grupo": f["grupo"], "cpus": f["cpus"], "memoria": f["memoria"],
             "gpu": bool(f["gpu"]), "gpu_memoria": o.get("gpu_memoria", 0), "en": o.get("en"),
-            "excluir": o.get("excluir", []), "una_por_pc": o.get("una_por_pc"),
+            "excluir": o.get("excluir", []), "una_por_pc": o.get("una_por_pc"), "datos": o.get("datos"),
             "creada": f["creada"], "usada": f["usada"]}
 
 

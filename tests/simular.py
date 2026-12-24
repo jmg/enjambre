@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prueba de punta a punta con 5 PCs simuladas (contenedores con SSH de verdad),
+"""Prueba de punta a punta con 6 PCs simuladas (contenedores con SSH de verdad),
 conectadas por un Wi-Fi simulado: demoras, señal que se va y conexiones que se cortan.
 
 Usa la red común de Docker, sin crear ninguna. Uso: python3 tests/simular.py [filtro]
@@ -26,7 +26,10 @@ TMP = Path(tempfile.mkdtemp(prefix="enjambre-sim-"))
 MARCA = "enjsim%d" % os.getpid()
 HILOS = os.cpu_count() or 4
 
-PCS = "abcde"        # la e casi no tiene disco
+PCS = "abcdef"       # la e casi no tiene disco; la f es solo para t_datos_tarea
+# El nombre sale del Dockerfile: si cambia, se arma otra imagen sola.
+IMAGEN = "enjambre-pc:" + hashlib.sha256((RAIZ / "tests/Dockerfile").read_bytes()).hexdigest()[:12]
+JEFE = threading.Lock()
 IPS = {}
 LAZO = asyncio.new_event_loop()
 
@@ -113,8 +116,8 @@ def configurar(archivo, redes):
 
 
 def levantar():
-    if not sh("docker", "images", "-q", "enjambre-pc"):
-        sh("docker", "build", "-q", "--network", "host", "-t", "enjambre-pc", str(RAIZ / "tests"))
+    if not sh("docker", "images", "-q", IMAGEN):
+        sh("docker", "build", "-q", "--network", "host", "-t", IMAGEN, str(RAIZ / "tests"))
     sh("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(TMP / "clave"))
 
     def una(i_pc):
@@ -123,12 +126,12 @@ def levantar():
         nucleos = ",".join(str((i * 3 + j) % HILOS) for j in range(min(4, HILOS)))
         poco = ["--tmpfs", "/home/dev:size=48m,uid=1001,gid=1001,mode=755"] if pc == "e" else []
         sh("docker", "run", "-d", "--rm", "--name", nombre, "--hostname", "sim-" + pc, "--cpuset-cpus", nucleos,
-           "--memory", "3g", "--memory-swap", "3g", "--init", *poco, "enjambre-pc")
+           "--memory", "3g", "--memory-swap", "3g", "--init", *poco, IMAGEN)
         subprocess.run(["docker", "exec", "-i", "-u", "dev", nombre, "bash", "-c",
                         "mkdir -p ~/.ssh; cat > ~/.ssh/authorized_keys"],
                        input=(TMP / "clave.pub").read_bytes(), check=True)
         return sh("docker", "inspect", "-f", "{{.NetworkSettings.Networks.bridge.IPAddress}}", nombre)
-    with ThreadPoolExecutor(5) as g:
+    with ThreadPoolExecutor(len(PCS)) as g:
         for pc, ip in zip(PCS, g.map(una, enumerate(PCS))):
             IPS[pc] = ip
     threading.Thread(target=LAZO.run_forever, daemon=True).start()
@@ -183,6 +186,48 @@ class Caso:
             p.kill()
             raise AssertionError("se colgó: %s\n%s" % (args, p.communicate()))
         return p.returncode, o.decode("utf-8", "replace"), e.decode("utf-8", "replace")
+
+
+class CasoDatos(Caso):
+    """enjambre corre en la PC principal, un contenedor que puede montar, y la carpeta está en la primera de `pcs`.
+    El montaje se ve solo ahí adentro: desde acá, self.abajo es lo que quedó en el disco de la principal."""
+
+    def __init__(self, nombre, pcs="a", **k):
+        super().__init__("datos-" + nombre, pcs=pcs, local=True, **k)
+        with open(self.dir / "cfg/config.ini", "a") as f:
+            f.write("preferencia = 50\n")       # la de esta PC: que ir a la del disco no sea casualidad
+        self.abajo, self.disco = self.dir / "casa/datos", "/home/dev/disco-" + nombre
+        self.abajo.parent.mkdir()
+        self.env = {**{x: self.env[x] for x in ("ENJAMBRE_CONFIG", "ENJAMBRE_DATOS")}, "HOME": str(self.abajo.parent)}
+        en_pc(pcs[0], "mkdir -p %s; echo hola > %s/saludo" % (self.disco, self.disco))
+        self.carpeta = "sim-%s:%s" % (pcs[0], self.disco)
+        with JEFE:
+            if not sh("docker", "ps", "-q", "-f", "name=%s-jefe" % MARCA):
+                sh("docker", "run", "-d", "--rm", "--name", MARCA + "-jefe", "--network", "host", "--device", "/dev/fuse",
+                   "--cap-add", "SYS_ADMIN", "--security-opt", "apparmor=unconfined", "--init", "-v", "%s:%s:ro" % (RAIZ, RAIZ),
+                   "-v", "%s:%s" % (TMP, TMP), IMAGEN, "sleep", "infinity")
+                sh("docker", "exec", MARCA + "-jefe", "bash", "-c", "getent passwd {0} || useradd -u {0} jefe".format(os.getuid()))
+
+    def lanzar(self, *orden):
+        variables = [x for par in self.env.items() for x in ("-e", "%s=%s" % par)]
+        return subprocess.Popen(["docker", "exec", "-u", str(os.getuid()), "-w", str(self.p), *variables, MARCA + "-jefe", *orden],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def abrir(self, *args):
+        return self.lanzar(str(RAIZ / "bin/enjambre"), *args)
+
+    def aca(self, orden, limite=60):
+        """La salida y los errores de algo corrido en la principal."""
+        o, e = self.lanzar("bash", "-c", orden).communicate(timeout=limite)
+        return (o + e).decode("utf-8", "replace")
+
+    def compartir(self, *opciones):
+        cod, o, e = self("datos", self.carpeta, *opciones)
+        assert cod == 0 and "está en ~/datos" in o, (cod, o, e)
+
+    def matar(self, que):
+        """sshfs, o el ssh que usa: como un corte largo que ya volvió."""
+        self.aca("pkill -9 -f '%s'" % {"sshfs": "^sshfs.*%s" % self.abajo, "ssh": "^ssh .*%s/ssh .*sftp" % self.dir}[que])
 
 
 def igual(a, b, extra=""):
@@ -873,6 +918,198 @@ def t_seguro_pc_que_contesta_mal():
         assert "sim-b" in o, (malo[:30], cod, o, e)
         cod, o, e = sin_traza(c, "correr", "--cpus", "1", "--memoria", "50M", "hostname")
         igual((cod, o), (0, "sim-b\n"), e)
+
+
+def t_datos_ida_y_vuelta():
+    c = CasoDatos("ida")
+    for args in (["datos"], ["correr", "--datos", "true"]):
+        cod, o, e = sin_traza(c, *args)
+        assert cod == 2 and "La primera vez: enjambre datos" in e, (cod, o, e)
+    cod, o, e = sin_traza(c, "datos", "sim-a:/no/existe")
+    assert cod == 2 and "sudo mkdir" in e, (cod, o, e)
+    c.compartir()
+    igual(c.aca("cat ~/datos/saludo; echo chau > ~/datos/vuelta"), "hola\n")
+    igual(en_pc("a", "cat %s/vuelta" % c.disco), "chau")
+    for p in [c.abrir("datos") for _ in range(3)]:          # montarla de nuevo no cambia nada
+        o, e = p.communicate(timeout=100)
+        igual(p.returncode, 0, e)
+    igual(c.aca("grep -c %s /proc/self/mounts" % c.abajo), "1\n")
+    cod, o, e = c("datos", "soltar")
+    assert cod == 0 and "Soltada" in o, (cod, o, e)
+    assert "denied" in c.aca("echo x > ~/datos/perdido") and "denied" in c.aca("mkdir -p ~/datos/a/b")
+    igual(os.listdir(c.abajo), [])
+    c.compartir("--solo-leer")
+    assert "Read-only" in c.aca("echo x > ~/datos/no") and "hola" in c.aca("cat ~/datos/saludo")
+    c.compartir()
+    igual(c.aca("echo si > ~/datos/si; cat ~/datos/si"), "si\n")
+
+
+ESCRITOR = """import os, sys, time
+with open(os.path.expanduser('~/datos/registro'), 'w') as f:
+    for i in range(int(sys.argv[1])):
+        f.write('%d\\n' % i); f.flush(); os.fsync(f.fileno()); print(i, flush=True); time.sleep(.05)
+print('ENTERO')"""
+
+
+def t_datos_corte_corto():
+    """Con cada línea confirmada con fsync, un corte menor que la tolerancia no pierde ninguna."""
+    red = Wifi("a")
+    c = CasoDatos("corto", redes={"a": red}, archivos={"e.py": ESCRITOR})
+    c.compartir()
+    p = c.lanzar("python3", "e.py", "200")
+    hasta(lambda: int(en_pc("a", "wc -l < %s/registro" % c.disco) or 0) > 20, que="escribir")
+    red.mudo = True
+    time.sleep(20)                      # más que los 15 s con los que cortan las demás conexiones
+    red.volver()
+    o, e = p.communicate(timeout=100)
+    assert p.returncode == 0 and o.endswith(b"ENTERO\n"), (p.returncode, o[-200:], e)
+    igual(en_pc("a", "cat %s/registro" % c.disco).split(), [str(i) for i in range(200)])
+
+
+def t_datos_corte_largo():
+    red = Wifi("a")
+    c = CasoDatos("largo", redes={"a": red}, archivos={"e.py": ESCRITOR}, tolerancia=12)
+    c.compartir()
+    p = c.lanzar("python3", "e.py", "100000")
+    hasta(lambda: en_pc("a", "cat %s/registro" % c.disco), que="escribir")
+    red.mudo = True
+    cod, o, e = sin_traza(c, "datos", limite=60)
+    assert cod == 2 and "sim-a no contesta" in e, (cod, o, e)
+    o, e = p.communicate(timeout=90)                        # recibe un error: no queda colgado
+    assert p.returncode == 1 and b"OSError" in e, (p.returncode, o[-200:], e)
+    red.volver()
+    confirmadas = [x for x in o.decode().split()]
+    hasta(lambda: c.aca("cat ~/datos/saludo") == "hola\n", que="que ande sin montarla de nuevo")
+    igual(en_pc("a", "cat %s/registro" % c.disco).split()[:len(confirmadas)], confirmadas)
+    igual(c("datos")[0], 0)
+
+
+def t_datos_muere_sshfs():
+    c = CasoDatos("muere")
+    c.compartir()
+    c.matar("sshfs")
+    for orden in ("echo x > ~/datos/perdido", "mkdir -p ~/datos/a/b"):
+        assert re.search("denied|not connected", c.aca(orden)), orden
+    c.aca("fusermount3 -uz ~/datos")                        # tampoco si alguien la limpia a mano
+    assert "denied" in c.aca("echo x > ~/datos/perdido")
+    igual(os.listdir(c.abajo), [])
+    c.compartir()
+    c.matar("sshfs")
+    igual(c("datos")[0], 0)
+    igual(c.aca("cat ~/datos/saludo"), "hola\n")
+
+
+def t_datos_soltar():
+    red = Wifi("a")
+    c = CasoDatos("soltar", redes={"a": red})
+    c.compartir()
+    p = c.lanzar("bash", "-c", "exec 3> ~/datos/abierto; echo ya; sleep 8765")
+    p.stdout.readline()
+    cod, o, e = sin_traza(c, "datos", "soltar")
+    assert cod == 2 and re.search(r"en uso: (bash|sleep) \(\d", e), (cod, o, e)
+    igual(c.aca("cat ~/datos/saludo"), "hola\n")
+    c.aca("pkill -f 'sleep 8765'")
+    p.communicate(timeout=20)
+    p = c.lanzar("bash", "-c", "while cat ~/datos/saludo; do sleep .1; done")
+    p.stdout.readline()
+    red.mudo = True
+    time.sleep(1)
+    cod, o, e = sin_traza(c, "datos", "soltar", limite=60)
+    assert cod == 0 and "No contestaba" in o, (cod, o, e)
+    p.communicate(timeout=20)                               # el que estaba trabado, terminó
+    igual((c.aca("grep -c %s /proc/self/mounts" % c.abajo), os.listdir(c.abajo)), ("0\n", []))
+    red.volver()
+    igual(c("datos")[0], 0)
+
+
+def t_datos_ajena():
+    c = CasoDatos("ajena")
+    c.abajo.mkdir()
+    (c.abajo / "tesis.txt").write_text("mía")
+    cod, o, e = sin_traza(c, "datos", c.carpeta)
+    assert cod == 2 and "no lo toco" in e, (cod, o, e)
+    igual((c.aca("cat ~/datos/tesis.txt; echo sigue > ~/datos/x"), (c.abajo / "x").read_text()), ("mía", "sigue\n"))
+    c.abajo.rename(c.dir / "otra")
+    c.abajo.symlink_to(c.dir / "otra")
+    cod, o, e = sin_traza(c, "datos")
+    assert cod == 2 and "no lo toco" in e, (cod, o, e)
+
+
+def t_datos_disco_sin_montar():
+    """Como un arranque sin el pool: la carpeta está, vacía y en el disco del sistema."""
+    c = CasoDatos("sinmontar")
+    c.compartir()
+    igual(c("datos", "soltar")[0], 0)
+    en_pc("a", "mv {0} {0}.pool; mkdir {0}".format(c.disco))
+    for args in (["datos"], ["correr", "--cpus", "1", "--memoria", "50M", "--datos-escribir", "touch $DATOS/corrio"]):
+        cod, o, e = sin_traza(c, *args)
+        assert cod in (1, 2) and "¿Está montado el disco" in e, (args, cod, o, e)
+    igual(en_pc("a", "ls -A " + c.disco), "")
+    cod, o, e = c("datos", c.carpeta)                       # «sí, es otra: usala»
+    assert cod == 0 and "marca" in o, (cod, o, e)
+    igual(c.aca("ls ~/datos"), "")
+    en_pc("a", "rm -r {0}; mv {0}.pool {0}".format(c.disco))
+    cod, o, e = sin_traza(c, "datos")
+    assert cod == 2 and "¿Está montado el disco" in e, (cod, o, e)
+
+
+def t_datos_tarea():
+    """Primero en la PC del disco; si está ocupada, en la propia; en otra, nunca."""
+    c = CasoDatos("tarea", pcs="fb", ajustes={"f": "max_cpus = 1\n"}, archivos={"x": "x"})
+    tarea = ["--cpus", "1", "--memoria", "50M", "echo $ENJAMBRE_PC $DATOS; cat $DATOS/saludo"]
+    c.compartir()
+    alla, aca = "sim-f %s\nhola\n" % c.disco, "aca %s\nhola\n" % c.abajo
+    igual(c("correr", "--datos", *tarea)[:2], (0, alla))
+    cod, o, e = c("correr", "--datos", "--en", "sim-b", "true")
+    assert cod == 2 and "no ve la carpeta compartida" in e and "sim-f" in e, (cod, o, e)
+    igual(c("correr", "--datos", "--en", "aca", *tarea)[:2], (0, aca))
+    ocupa = c.abrir("correr", "--en", "sim-f", "--cpus", "1", "--memoria", "50M", "touch ~/ocupada; until [ -e ~/libre ]; do sleep .2; done")
+    hasta(lambda: en_pc("f", "ls ~/ocupada"), que="ocupar la del disco")
+    igual(c("correr", "--datos", *tarea)[:2], (0, aca))
+    c.escribir(".enjambre.ini", "[proyecto]\ndatos = leer\n")
+    cod, o, e = c("partir", "--todo", "--valores", "1,2", "--cpus", "1", "--memoria", "50M", "echo {}-$ENJAMBRE_PC; cat $DATOS/saludo")
+    assert cod == 0 and "1-aca" in o and "2-aca" in o and o.count("hola") == 2, (cod, o, e)
+    igual(c("datos", "soltar")[0], 0)
+    p = c.abrir("correr", *tarea)
+    hasta(lambda: "aca no la tiene montada" in "".join(x.read_text() for x in c.dir.glob("datos/registros/*")), que="decir por qué espera")
+    en_pc("f", "touch ~/libre")
+    igual((p.communicate(timeout=60)[0].decode(), p.returncode), (alla, 0))
+    ocupa.communicate(timeout=30)
+
+
+def t_datos_se_corta_en_el_medio():
+    """El comando no encuentra nada y termina con 0: igual hay que repetirlo donde está el disco."""
+    c = CasoDatos("medio", archivos={"x": "x"}, redes={"a": Wifi("a")})
+    c.compartir()
+    for i, que in enumerate(("sshfs", "ssh")):
+        c("pc", "pausar", "sim-a")
+        p = c.abrir("correr", "--cpus", "1", "--memoria", "50M", "--datos",
+                    "touch ../ya%d; [ $ENJAMBRE_PC = sim-a ] || until [ -e ../sigue%d ]; do sleep .1; done; "
+                    "for f in $DATOS/s*; do cat $f; done 2>/dev/null; echo FIN-$ENJAMBRE_PC" % (i, i))
+        hasta(lambda: (c.dir / ("ya%d" % i)).exists(), que="arrancar acá")
+        c("pc", "activar", "sim-a")
+        c.matar(que)
+        (c.dir / ("sigue%d" % i)).touch()
+        o, e = p.communicate(timeout=100)
+        o, e = o.decode(), e.decode()
+        assert p.returncode == 0 and "FIN-aca" in o and o.endswith("hola\nFIN-sim-a\n") and "se cortó" in e, (que, p.returncode, o, e)
+        igual(c("datos")[0], 0)
+
+
+def t_datos_escribir_una_vez():
+    red = Wifi("a")
+    c = CasoDatos("escribir", archivos={"x": "x"}, redes={"a": red}, tolerancia=12)
+    c.compartir()
+    p = c.abrir("correr", "--cpus", "1", "--memoria", "50M", "--datos-escribir", "echo $ENJAMBRE_PC >> $DATOS/veces; sleep 60")
+    hasta(lambda: en_pc("a", "cat %s/veces" % c.disco), que="arrancar")
+    red.mudo = True
+    o, e = p.communicate(timeout=90)
+    igual(p.returncode, 75, e.decode())
+    red.volver()
+    time.sleep(3)
+    igual(en_pc("a", "cat %s/veces" % c.disco), "sim-a")
+    cod, o, e = c("correr", "--datos-escribir", "--en", "aca", "true")
+    assert cod == 2 and "no tiene el disco" in e, (cod, o, e)
 
 
 def t_zz_pc_apagada_y_congelada():

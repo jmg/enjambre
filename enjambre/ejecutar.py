@@ -7,7 +7,7 @@ import subprocess
 import threading
 import time
 
-from . import base, copia, red, reparto
+from . import base, copia, datos, red, reparto
 from .config import Error, pcs
 
 
@@ -78,9 +78,12 @@ class Ejecutor:
             pedido = base.pedido(t)
             disponibles = pcs()
             posibles = reparto.permitidas(pedido, disponibles)
+            sin_datos = "; ".join("%s %s" % (p.nombre, reparto.sin_datos(pedido, p)) for p in disponibles
+                                  if pedido["en"] in (None, p.nombre) and reparto.sin_datos(pedido, p))
             if not posibles:
                 raise Error("No queda ninguna PC donde correrla" + (
-                    ": «%s» no está o está desactivada." % pedido["en"] if pedido["en"] and not pedido["excluir"]
+                    ": %s." % sin_datos if sin_datos and not pedido["excluir"]
+                    else ": «%s» no está o está desactivada." % pedido["en"] if pedido["en"] and not pedido["excluir"]
                     else " (fallaron: %s)." % ", ".join(pedido["excluir"]) if pedido["excluir"] else "."))
             buenas, errores = red.medidas(disponibles)
             razones = {p.nombre: reparto.imposible(pedido, reparto.capacidad(p, buenas[p.nombre], []))
@@ -99,6 +102,7 @@ class Ejecutor:
             if time.monotonic() > avisado:
                 texto = "esperando lugar" if any(p.nombre in buenas for p in posibles) else \
                     "ninguna PC contesta (%s)" % "; ".join("%s: %s" % x for x in errores.items())
+                texto += ". Las otras no sirven: " + sin_datos if sin_datos else ""
                 if texto != dicho:
                     self.avisar(texto)
                     dicho = texto
@@ -110,7 +114,8 @@ class Ejecutor:
                 "memoria": t["memoria"], "gpu": bool(t["gpu"]), "limite": t["opciones"].get("limite"),
                 "login": not pc.local, "antes": pc.antes, "quien": socket.gethostname(),
                 "nombre": self.proy.raiz.name, "env": {
-                    "ENJAMBRE": "1", "ENJAMBRE_PC": pc.nombre, "ENJAMBRE_TAREA": str(t["id"])}}
+                    "ENJAMBRE": "1", "ENJAMBRE_PC": pc.nombre, "ENJAMBRE_TAREA": str(t["id"]),
+                    **({"DATOS": pc.datos} if t["opciones"].get("datos") else {})}}
 
     def _medida(self, m):
         base.poner(self.id, usada=m["usada"], pico=max(m["pico"], base.tarea(self.id)["pico"]))
@@ -177,6 +182,11 @@ class Ejecutor:
         spec = self._spec(t, pc, os.path.normpath(os.path.join(dir_, self.proy.subcarpeta))
                           if dir_ else "", t["comando"])
         spec["path"] = copia.caminos(self.proy, dir_) if dir_ else []
+        testigo = None
+        if o.get("datos") and pc.local:
+            testigo = datos.Testigo()
+        elif o.get("datos"):
+            datos.comprobar(pc, self.cortar, self.avisar)
         base.poner(self.id, estado="corriendo")
         self.avisar("corriendo en %s" % pc.nombre)
         parar, tunel = threading.Event(), None
@@ -190,8 +200,12 @@ class Ejecutor:
             if c and o.get("vivo"):
                 threading.Thread(target=self._vivo, args=(pc, c["n"], parar, antes), daemon=True).start()
             fin = red.correr(pc, spec, self._salida, self._medida, self.cortar, self.avisar)
+            if testigo and fin["motivo"] != "cancelada" and not testigo.sigue(self.cortar):
+                raise datos.Caida("~/datos se cortó mientras corría: lo que hizo no vale")
         finally:
             parar.set()
+            if testigo:
+                testigo.soltar()
             if tunel:
                 tunel.join(5)
         if fin["motivo"] == "cancelada":
@@ -301,12 +315,17 @@ class Ejecutor:
                             break
                         base.poner(self.id, estado="espera", pc=None, opciones=json.dumps(o))
                         continue
-                    red.marcar_caida(pc, str(e))
-                    self.avisar("se perdió %s: %s" % (pc.nombre, e))
+                    if isinstance(e, datos.Caida):
+                        nota = str(e)
+                    else:
+                        red.marcar_caida(pc, str(e))
+                        nota = "se perdió %s: %s" % (pc.nombre, e)
+                    self.avisar(nota)
                     if t["intentos"] > o.get("reintentos", 2):
-                        codigo, nota = 75, "se perdió la PC: %s" % e
+                        codigo = 75
                         break
-                    if not o.get("en"):
+                    nota = ""
+                    if not o.get("en") and not (o.get("datos") and pc.datos_id):    # sin esa, la carpeta no está en ninguna
                         o["excluir"] = sorted(set(o.get("excluir", [])) | {pc.nombre})
                         if not reparto.permitidas(base.pedido(t), pcs()):
                             o["excluir"] = []       # ya fallaron todas: que vuelva la que vuelva

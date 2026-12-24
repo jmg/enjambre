@@ -44,13 +44,25 @@ def cabe(tarea, cap):
     return True
 
 
+def sin_datos(tarea, pc):
+    """Por qué la tarea no puede usar la carpeta compartida desde esa PC. None si puede o no la pidió."""
+    if not tarea.get("datos") or pc.datos_id:
+        return None
+    if tarea["datos"] == "escribir":
+        return "no tiene el disco"
+    if pc.datos:
+        return None
+    return "no la tiene montada (enjambre datos)" if pc.local else "no ve la carpeta compartida"
+
+
 def permitidas(tarea, pcs):
     return [p for p in pcs if (not tarea.get("en") or p.nombre == tarea["en"])
-            and p.nombre not in tarea.get("excluir", ())]
+            and p.nombre not in tarea.get("excluir", ()) and not sin_datos(tarea, p)]
 
 
 def elegir(tarea, pcs, medidas, reservas, bloqueadas=()):
-    """La PC con más CPU libre de verdad entre las que tienen lugar. None si ninguna."""
+    """La PC con más CPU libre de verdad entre las que tienen lugar. None si ninguna.
+    Si usa la carpeta compartida, primero la que tiene el disco."""
     mejor, puntos = None, None
     for pc in permitidas(tarea, pcs):
         if pc.nombre not in medidas or pc.nombre in bloqueadas:
@@ -60,7 +72,7 @@ def elegir(tarea, pcs, medidas, reservas, bloqueadas=()):
             continue
         cap = capacidad(pc, medidas[pc.nombre], propias)
         if cabe(tarea, cap):
-            p = (cap["libres"] + pc.preferencia, cap["memoria"])
+            p = (bool(tarea.get("datos") and pc.datos_id), cap["libres"] + pc.preferencia, cap["memoria"])
             if puntos is None or p > puntos:
                 mejor, puntos = pc.nombre, p
     return mejor

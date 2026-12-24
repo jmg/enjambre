@@ -34,7 +34,7 @@ class Rechazo(Perdida):
 
 
 class SinLugar(Perdida):
-    """La PC contesta, pero no le queda disco."""
+    """La PC contesta, pero no le queda disco o no ve la carpeta compartida."""
 
 
 def ssh(pc, tunel=False, espera=6):

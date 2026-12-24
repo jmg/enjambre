@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from enjambre import base, config, copia, partir, reparto
+from enjambre import base, config, copia, datos, partir, reparto
 from enjambre.config import PC, Error
 
 
@@ -107,6 +107,57 @@ class Reparto(unittest.TestCase):
         self.assertEqual(self.turno("1", [tarea("1", 1, grupo="g", una_por_pc=True)], m, r), "b")
         self.assertEqual(self.turno("1", [tarea("1", excluir=["a"])], m), "b")
         self.assertIsNone(self.turno("1", [tarea("1", en="c")], m))
+
+
+    def test_carpeta_compartida(self):
+        """Primero la PC del disco, aunque esté más cargada; después esta, si la montó. Las otras, nunca."""
+        disco, aca = PC("disco", "d", datos="/datos", datos_id="1", preferencia=-9), PC("aca", "", datos="/home/x/datos")
+        m = {"disco": medida(uso=.9), "aca": medida(), "b": medida()}
+        leer, llena = [tarea("1", datos="leer")], {"disco": [tarea("x", 12)]}
+        pcs = (aca, B, disco)
+        self.assertEqual(self.turno("1", leer, m, pcs=pcs), "disco")
+        self.assertEqual(self.turno("1", leer, m, llena, pcs=pcs), "aca")
+        self.assertIsNone(self.turno("1", leer, m, llena, pcs=(PC("aca", ""), B, disco)))
+        self.assertIsNone(self.turno("1", [tarea("1", datos="escribir")], m, llena, pcs=pcs))
+        self.assertIn(self.turno("1", [tarea("1")], m, pcs=pcs), ("aca", "b"))
+
+
+class Datos(unittest.TestCase):
+    def setUp(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.d = Path(t.name).resolve()
+        (self.d / "montajes").write_text("")
+        for p in (mock.patch.dict(os.environ, HOME=str(self.d)), mock.patch.object(config, "MONTAJES", self.d / "montajes"),
+                  mock.patch.object(config, "DIR_CONFIG", self.d), mock.patch.object(config, "ARCHIVO", self.d / "config.ini")):
+            p.start()
+            self.addCleanup(p.stop)
+        (self.d / "config.ini").write_text("[pc aca]\n[pc a]\nssh = ana@a\nactiva = no\n[pc b]\nssh = b\n")
+
+    def test_config_y_montaje(self):
+        self.assertRaises(Error, config.disco)
+        config.poner_datos("b", "/vieja", "m0", True)
+        config.poner_datos("a", "/mis datos", "m1", False)
+        self.assertEqual([(p.nombre, p.datos, p.datos_id) for p in config.pcs(True)],
+                         [("aca", "", ""), ("a", "/mis datos", "m1"), ("b", "", "")])
+        linea = "ana@a:%s %s/datos fuse.sshfs %s,nosuid,user_id=1000 0 0\n"
+        for origen, modo, espero in (("/mis\\040datos", "rw", str(self.d / "datos")), ("/mis\\040datos", "ro", ""), ("/otra", "rw", "")):
+            (self.d / "montajes").write_text("proc /proc proc rw 0 0\n" + linea % (origen, self.d, modo))
+            self.assertEqual(config.pcs()[0].datos, espero)
+
+    def test_orden_sshfs(self):
+        orden = datos.orden_sshfs(PC("a", "ana@a", ["-o", "Ciphers=x,y"], tolerancia=60, datos="/mis datos"), "/p")
+        self.assertEqual(orden[:3], ["sshfs", "ana@a:/mis datos", "/p"])
+        self.assertIn("ssh_command=ssh -o ServerAliveInterval=10 -o ServerAliveCountMax=6 ", orden[4])
+        self.assertIn("Ciphers=x\\,y", orden[4])
+        self.assertRaises(Error, datos.orden_sshfs, PC("a", "a", ["-F", "/mi carpeta/ssh"], datos="/d"), "/p")
+
+    def test_no_toca_una_carpeta_con_cosas(self):
+        (self.d / "datos").mkdir(0o755)
+        (self.d / "datos/x").write_text("")
+        with self.assertRaises(Error), mock.patch("subprocess.run", side_effect=AssertionError):
+            datos._montar(PC("a", "a", datos="/d"))
+        self.assertEqual((self.d / "datos").stat().st_mode & 0o777, 0o755)
 
 
 class Carpeta(unittest.TestCase):
