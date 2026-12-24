@@ -35,7 +35,7 @@ async function ver(){try{const d=await(await fetch('/api/estado')).json();$('pcs
 if(p.error){c.append(el('div',p.activa?'No contesta: '+p.error:'En pausa',p.activa?'mal':'s'));return c}
 c.append(el('div',p.tareas+(p.tareas==1?' tarea':' tareas')+' · '+p.reservadas+' de '+p.dar+' hilos reservados','s'),barra('CPU',Math.round(p.uso*100)+'% de '+p.cpus+' hilos',p.uso),barra('Memoria',gb(p.memoria-p.disponible)+' de '+gb(p.memoria),1-p.disponible/p.memoria));
 p.gpus.forEach(g=>c.append(barra(g.nombre.replace('NVIDIA GeForce ',''),g.uso+'% · '+gb(g.memoria-g.libre)+' de '+gb(g.memoria),g.uso/100)));return c}));
-tabla($('ahora'),d.ahora,'No hay nada corriendo ni esperando.');tabla($('antes'),d.antes,'Todavía no corrió nada.');$('hora').textContent='Al día: '+new Date().toLocaleTimeString('es-AR')}
+tabla($('ahora'),d.ahora,'No hay nada corriendo ni esperando.');tabla($('antes'),d.antes,'Todavía no corrió nada.');$('hora').textContent='Al día: '+new Date().toLocaleTimeString('es-AR',{hour12:false})}
 catch(e){$('hora').textContent='El panel dejó de contestar'}setTimeout(ver,3000)}ver()
 </script></html>"""
 

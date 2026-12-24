@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prueba de punta a punta con 4 PCs simuladas (contenedores con SSH de verdad),
+"""Prueba de punta a punta con 5 PCs simuladas (contenedores con SSH de verdad),
 conectadas por un Wi-Fi simulado: demoras, señal que se va y conexiones que se cortan.
 
 Usa la red común de Docker, sin crear ninguna. Uso: python3 tests/simular.py [filtro]
@@ -26,7 +26,7 @@ TMP = Path(tempfile.mkdtemp(prefix="enjambre-sim-"))
 MARCA = "enjsim%d" % os.getpid()
 HILOS = os.cpu_count() or 4
 
-
+PCS = "abcde"        # la e casi no tiene disco
 IPS = {}
 LAZO = asyncio.new_event_loop()
 
@@ -101,13 +101,13 @@ def sh(*a, **k):
 
 
 def en_pc(pc, orden):
-    return subprocess.run(["docker", "exec", "-u", "jm", "%s-%s" % (MARCA, pc), "bash", "-c", orden],
+    return subprocess.run(["docker", "exec", "-u", "dev", "%s-%s" % (MARCA, pc), "bash", "-c", orden],
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout.strip()
 
 
 def configurar(archivo, redes):
     archivo.write_text("".join(
-        "Host sim-%s\n HostName 127.0.0.1\n Port %d\n User jm\n IdentityFile %s/clave\n IdentitiesOnly yes\n"
+        "Host sim-%s\n HostName 127.0.0.1\n Port %d\n User dev\n IdentityFile %s/clave\n IdentitiesOnly yes\n"
         " StrictHostKeyChecking no\n UserKnownHostsFile /dev/null\n LogLevel ERROR\n" % (pc, red.puerto, TMP)
         for pc, red in redes.items()))
 
@@ -121,17 +121,19 @@ def levantar():
         i, pc = i_pc
         nombre = "%s-%s" % (MARCA, pc)
         nucleos = ",".join(str((i * 3 + j) % HILOS) for j in range(min(4, HILOS)))
+        poco = ["--tmpfs", "/home/dev:size=48m,uid=1001,gid=1001,mode=755"] if pc == "e" else []
         sh("docker", "run", "-d", "--rm", "--name", nombre, "--hostname", "sim-" + pc, "--cpuset-cpus", nucleos,
-           "--memory", "3g", "--init", "enjambre-pc")
-        subprocess.run(["docker", "exec", "-i", "-u", "jm", nombre, "bash", "-c", "cat > ~/.ssh/authorized_keys"],
+           "--memory", "3g", "--memory-swap", "3g", "--init", *poco, "enjambre-pc")
+        subprocess.run(["docker", "exec", "-i", "-u", "dev", nombre, "bash", "-c",
+                        "mkdir -p ~/.ssh; cat > ~/.ssh/authorized_keys"],
                        input=(TMP / "clave.pub").read_bytes(), check=True)
         return sh("docker", "inspect", "-f", "{{.NetworkSettings.Networks.bridge.IPAddress}}", nombre)
-    with ThreadPoolExecutor(4) as g:
-        for pc, ip in zip("abcd", g.map(una, enumerate("abcd"))):
+    with ThreadPoolExecutor(5) as g:
+        for pc, ip in zip(PCS, g.map(una, enumerate(PCS))):
             IPS[pc] = ip
     threading.Thread(target=LAZO.run_forever, daemon=True).start()
-    configurar(TMP / "ssh", {pc: Wifi(pc) for pc in "abcd"})
-    for pc in "abcd":
+    configurar(TMP / "ssh", {pc: Wifi(pc) for pc in PCS})
+    for pc in PCS:
         for _ in range(50):
             if subprocess.run(["ssh", "-F", str(TMP / "ssh"), "-o", "BatchMode=yes", "sim-" + pc, "true"],
                               stderr=subprocess.DEVNULL).returncode == 0:
@@ -144,7 +146,8 @@ def levantar():
 class Caso:
     """Una cola y un proyecto propios."""
 
-    def __init__(self, nombre, pcs="ab", archivos=None, redes=None, ajustes=None, tolerancia=90):
+    def __init__(self, nombre, pcs="ab", archivos=None, redes=None, ajustes=None, tolerancia=90,
+                 local=False, ssh_extra=""):
         self.dir = TMP / nombre
         self.p = self.dir / ("proyecto " + nombre)        # con espacio, a propósito
         self.p.mkdir(parents=True)
@@ -153,9 +156,12 @@ class Caso:
         cfg.mkdir()
         (cfg / "config.ini").write_text("".join(
             "[pc sim-%s]\nssh = sim-%s\nopciones_ssh = -F %s\ndejar_memoria = 100M\ntolerancia = %d\n%s\n"
-            % (x, x, self.dir / "ssh" if redes else TMP / "ssh", tolerancia, (ajustes or {}).get(x, "")) for x in pcs))
+            % (x, x, self.dir / "ssh" if redes or ssh_extra else TMP / "ssh", tolerancia, (ajustes or {}).get(x, ""))
+            for x in pcs) + ("[pc aca]\ndejar_memoria = 100M\n" if local else ""))
         if redes:
             configurar(self.dir / "ssh", redes)
+        elif ssh_extra:
+            (self.dir / "ssh").write_text(ssh_extra + (TMP / "ssh").read_text())
         self.env = {**os.environ, "ENJAMBRE_CONFIG": str(cfg), "ENJAMBRE_DATOS": str(self.dir / "datos")}
         for ruta, texto in (archivos or {}).items():
             self.escribir(ruta, texto)
@@ -183,7 +189,7 @@ def igual(a, b, extra=""):
     assert a == b, "esperaba %r y salió %r %s" % (b, a, extra)
 
 
-def hasta(f, limite=20, que=""):
+def hasta(f, limite=60, que=""):
     fin = time.time() + limite
     while time.time() < fin:
         r = f()
@@ -240,6 +246,7 @@ def t_tests_node_repartidos():
     c.escribir("tests/t3.test.js", "require('node:test')('roto',()=>{throw new Error('ESTE-FALLA')})")
     cod, o, e = c("tests", "--cpus", "1")
     igual(cod, 1, o + e)
+    assert "ESTE-FALLA" in o + e and "sin contar" not in e, o + e
     assert "ESTE-FALLA" in o and "3 de 4 partes bien" in o, o
 
 
@@ -437,6 +444,366 @@ def t_pantalla_lenta_no_es_corte():
     igual(hashlib.sha256(primero + o).hexdigest(),
           hashlib.sha256("".join("%d\n" % i for i in range(1, 900001)).encode()).hexdigest(), e.decode())
     assert "se cortó" not in e.decode(), e
+
+
+def sin_traza(c, *args, limite=40):
+    cod, o, e = c(*args, limite=limite)
+    assert "Traceback" not in e, "%s\n%s" % (args, e[-1500:])
+    return cod, o, e
+
+
+def t_raro_opciones_despues():
+    """Como en el README: enjambre correr "npm run build" --traer dist"""
+    c = Caso("despues", archivos={"x": "x"})
+    cod, o, e = c("correr", "mkdir -p dist; hostname > dist/quien", "--en", "sim-b", "--traer", "dist", "--cpus", "1")
+    igual(cod, 0, o + e)
+    igual((c.p / "dist/quien").read_text().strip(), "sim-b")
+    cod, o, e = c("correr", "--cpus", "1", "echo", "--traer", "a b")       # sin comillas, es todo del comando
+    igual((cod, o), (0, "--traer a b\n"), e)
+    cod, o, e = c("correr", "echo uno dos", "--no-existe")
+    assert cod == 2 and "no-existe" in e, (cod, o, e)
+
+
+def t_raro_traer_desde_subcarpeta():
+    c = Caso("sub", archivos={"web/x": "x"})
+    raiz, c.p = c.p, c.p / "web"
+    cod, o, e = c("correr", "--cpus", "1", "--traer", "dist", "--traer", "nada", "mkdir -p dist; echo ok > dist/f")
+    igual(cod, 0, o + e)
+    assert (raiz / "web/dist/f").exists() and "no hay" in e, e
+
+
+def t_raro_salida_cerrada():
+    """enjambre correr ... | head: tiene que terminar, y también allá."""
+    c = Caso("head", archivos={"x": "x"})
+    p = c.abrir("correr", "--cpus", "1", "--en", "sim-a", "exec -a yes-head yes")
+    p.stdout.read(1000)
+    p.stdout.close()
+    try:
+        p.wait(20)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        raise AssertionError("sigue corriendo con la salida cerrada")
+    hasta(lambda: not en_pc("a", "pgrep -f yes-head"), 15, "que se corte allá")
+
+
+def t_raro_disco_lleno_corriendo():
+    c = Caso("lleno", pcs="e", archivos={"x": "x"})
+    cod, o, e = c("correr", "--cpus", "1", "--una-vez", "head -c 90000000 /dev/zero; echo LISTO >&2", limite=60)
+    assert cod not in (0, 130) and "LISTO" not in e and re.search("disco|espacio|lugar", e), (cod, len(o), e)
+    hasta(lambda: not en_pc("e", "ls ~/.enjambre/activos"), 10, "que no quede anotada")
+    igual(c("correr", "--cpus", "1", "echo sigue-sirviendo")[:2], (0, "sigue-sirviendo\n"))
+
+
+def t_raro_disco_lleno_copiando():
+    c = Caso("nocabe", pcs="de", archivos={"x": "x"}, ajustes={"e": "preferencia = 50\n"})
+    (c.p / "grande.bin").write_bytes(os.urandom(70_000_000))
+    cod, o, e = c("correr", "--cpus", "1", "hostname")
+    igual((cod, o), (0, "sim-d\n"), e)
+    cod, o, e = c("correr", "--cpus", "1", "--en", "sim-e", "hostname")
+    assert cod == 1 and "disco" in e, (cod, o, e)
+    igual(en_pc("e", "find ~/.enjambre/proyectos -size +1M"), "", "quedó ocupando el disco")
+
+
+def t_raro_cancelar_copiando():
+    red = Wifi("b", mbs=1)
+    c = Caso("cortacopia", pcs="b", redes={"b": red})
+    (c.p / "grande.bin").write_bytes(os.urandom(40_000_000))
+    p = c.abrir("correr", "--cpus", "1", "true")
+    hasta(lambda: red.pasados > 1e6, que="copiar")
+    t = time.time()
+    p.send_signal(signal.SIGINT)
+    p.communicate(timeout=60)
+    igual(p.returncode, 130)
+    assert time.time() - t < 6, "tardó %.0f s en cancelar" % (time.time() - t)
+
+
+def t_raro_vivo_no_borra_lo_de_alla():
+    c = Caso("vivo2", archivos={"a.txt": "1", "viejo/b.txt": "1", ".env": "CLAVE=secreta"})
+    p = c.abrir("correr", "--cpus", "1", "--en", "sim-b", "--vivo",
+                "echo datos > base.db; pwd > ~/donde-vivo2; while sleep 0.2; do :; done")
+    donde = hasta(lambda: en_pc("b", "cat ~/donde-vivo2"), que="arrancar")
+    time.sleep(1.5)
+    c.escribir("a.txt", "22")
+    c.escribir(".env", "CLAVE=otra")
+    (c.p / "viejo/b.txt").rename(c.p / "c.txt")
+    (c.p / "viejo").rmdir()
+    hasta(lambda: en_pc("b", "cat '%s/a.txt'" % donde) == "22", que="copiar el cambio")
+    quedo = [".", "./a.txt", "./base.db", "./c.txt"]
+    listar = "cd '%s' && find . -type f -o -type d | sort | tr '\\n' ' '" % donde
+    hasta(lambda: en_pc("b", listar).split() == quedo, que="borrar allá lo borrado acá: " + en_pc("b", listar))
+    time.sleep(2)
+    igual(en_pc("b", listar).split(), quedo)
+    p.send_signal(signal.SIGINT)
+    p.communicate(timeout=20)
+
+
+def t_raro_vivo_mientras_instala():
+    """Lo que se guarda mientras instala dependencias también tiene que llegar."""
+    c = Caso("vivo3", archivos={"a.txt": "1", ".enjambre.ini": "[proyecto]\npreparar = touch ~/instala-vivo3; sleep 4\n"})
+    p = c.abrir("correr", "--cpus", "1", "--en", "sim-b", "--vivo", "until grep 2 a.txt; do sleep 0.2; done; echo LLEGO")
+    hasta(lambda: en_pc("b", "ls ~/instala-vivo3"), que="instalar")
+    c.escribir("a.txt", "2")
+    o, e = p.communicate(timeout=60)
+    igual((p.returncode, o.decode().split()), (0, ["2", "LLEGO"]), e.decode())
+
+
+def t_raro_cancelar_con_mucha_salida():
+    """No tiene que esperar a que baje todo lo que quedó por mostrar."""
+    red = Wifi("d", mbs=3)
+    c = Caso("atrasada", pcs="d", archivos={"x": "x"}, redes={"d": red})
+    p = subprocess.Popen([str(RAIZ / "bin/enjambre"), "correr", "--cpus", "1", "head -c 900000000 /dev/zero; sleep 50"],
+                         cwd=c.p, env=c.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    hasta(lambda: red.pasados > 5e6, que="arrancar")
+    t = time.time()
+    p.send_signal(signal.SIGINT)
+    igual((p.wait(60), time.time() - t < 25), (130, True), p.stderr.read().decode())
+    igual(en_pc("d", "ls ~/.enjambre/activos ~/.enjambre/tareas | grep -v :"), "", "quedó algo allá")
+
+
+def t_raro_blender_en_subcarpeta():
+    """Con un Blender de mentira que saltea un cuadro: se tiene que notar."""
+    for pc in "ab":
+        en_pc(pc, "mkdir -p ~/bin; cat > ~/bin/blender <<'X'\n#!/bin/bash\nwhile getopts 'b:o:s:e:a' x; do declare $x=\"$OPTARG\"; done\n"
+                  "for i in $(seq $s $e); do [ $i = 13 ] || echo $b > \"${o%%#*}$(printf %04d $i).png\"; done\nX\nchmod +x ~/bin/blender")
+    c = Caso("blend", archivos={"escenas/mi escena.blend": "x"})
+    cod, o, e = c("blender", "escenas/mi escena.blend", "--cuadros", "1-12", "--cpus", "1", "--memoria", "100M")
+    igual((cod, sorted(x.name for x in (c.p / "escenas/render").iterdir())),
+          (0, ["cuadro_%04d.png" % i for i in range(1, 13)]), o + e)
+    cod, o, e = c("blender", "escenas/mi escena.blend", "--cuadros", "12-14", "--bloque", "3", "--cpus", "1", "--memoria", "100M")
+    assert cod == 1 and "Faltan los cuadros: 13" in o, (cod, o, e)
+
+
+def t_raro_archivos_dificiles():
+    nombres = ["con espacio.txt", "ñandú-日本.txt", "-guion", "comilla'\"$HOME`x`.txt", "salto\nlinea", "[a]*?.txt"]
+    c = Caso("dificil", archivos={n: "ok" for n in nombres})
+    with open(os.fsencode(str(c.p)) + b"/latin\xf1.txt", "w") as f:
+        f.write("ok")
+    os.symlink("/no/existe", c.p / "roto")
+    os.symlink("con espacio.txt", c.p / "bueno")
+    os.mkfifo(c.p / "tubo")
+    c.escribir("solo-lectura/f", "1")
+    os.chmod(c.p / "solo-lectura", 0o555)
+    c.escribir("prohibido/f", "1")
+    os.chmod(c.p / "prohibido", 0)
+    c.escribir("sin-permiso.key", "1")
+    os.chmod(c.p / "sin-permiso.key", 0)
+    try:
+        cod, o, e = sin_traza(c, "correr", "--cpus", "1", "--en", "sim-a", "cat bueno; grep -l ok -r -Z . | tr -cd '\\0' | wc -c")
+        igual((cod, o.split()), (0, ["ok7"]), e)
+        assert "prohibido" in e and "sin-permiso.key" in e, "no avisó lo que no pudo leer: " + e
+        os.unlink(c.p / "con espacio.txt")                   # lo borrado se borra igual
+        os.chmod(c.p / "solo-lectura", 0o755)
+        c.escribir("solo-lectura/f", "2")
+        c.escribir("solo-lectura/g", "2")
+        os.chmod(c.p / "solo-lectura", 0o555)
+        cod, o, e = sin_traza(c, "correr", "--cpus", "1", "--en", "sim-a", "ls con*; cat solo-lectura/*")
+        igual((cod, o), (0, "22"), e)
+        cod, o, e = sin_traza(c, "partir", "--cpus", "1", "--memoria", "100M", "--archivos", "*.txt", "--todo", "cat {} && echo =BIEN")
+        igual((cod, o.count("ok=BIEN")), (0, 4), o + e)      # incluye el nombre que no es UTF-8
+    finally:
+        os.chmod(c.p / "prohibido", 0o755)
+        os.chmod(c.p / "solo-lectura", 0o755)
+
+
+def t_raro_archivos_de_root_alla():
+    """Lo que deja un contenedor corrido como root en la copia."""
+    c = Caso("root", archivos={"a": "1", "datos/x": "1"})
+    igual(c("correr", "--cpus", "1", "--en", "sim-a", "pwd > ~/donde-root")[0], 0)
+    donde = en_pc("a", "cat ~/donde-root")
+    sh("docker", "exec", MARCA + "-a", "bash", "-c", "cd '%s' && mkdir pg && echo 1 > pg/f && chmod 700 pg" % donde)
+    c.escribir("a", "2")
+    cod, o, e = c("correr", "--cpus", "1", "--en", "sim-a", "cat a")
+    igual((cod, o), (0, "2"), e)
+    sh("docker", "exec", MARCA + "-a", "bash", "-c", "cd '%s' && chown -R root datos && chmod 755 datos" % donde)
+    c.escribir("datos/x", "nuevo")
+    cod, o, e = c("correr", "--cpus", "1", "--en", "sim-a", "cat datos/x")
+    assert cod == 1 and "nuevo" not in o and "datos" in e, "corrió con archivos viejos sin decirlo: %s" % ((cod, o, e),)
+
+
+def t_raro_cancelar_sin_senal_y_repetir():
+    """La cancelada sin conexión no puede seguir corriendo en la misma carpeta que la nueva."""
+    red = Wifi("b")
+    c = Caso("repetir", pcs="b", archivos={"x": "x"}, redes={"b": red})
+    p = c.abrir("correr", "--cpus", "1", "while sleep 0.1; do date +%s.%N >> ~/vieja-repetir; done")
+    hasta(lambda: en_pc("b", "cat ~/vieja-repetir"), que="arrancar")
+    red.cortar()
+    time.sleep(1)
+    p.send_signal(signal.SIGINT)
+    p.communicate(timeout=30)
+    igual(p.returncode, 130)
+    red.volver()
+    cod, o, e = c("correr", "--cpus", "1", "date +%s.%N; sleep 2")
+    igual(cod, 0, e)
+    vieja = float(en_pc("b", "tail -1 ~/vieja-repetir"))
+    assert vieja < float(o), "la vieja siguió %.1f s con la nueva corriendo" % (vieja - float(o))
+
+
+def t_raro_veinte_a_la_vez():
+    c = Caso("veinte", archivos={"x": "x"})
+    ps = [c.abrir("cola", "-t") for _ in range(20)] + \
+         [c.abrir("correr", "--cpus", "1", "--memoria", "50M", "echo n%d" % i) for i in range(12)]
+    for i, p in enumerate(ps):
+        o, e = p.communicate(timeout=90)
+        assert p.returncode == 0 and b"Traceback" not in e, (i, o, e)
+        if i >= 20:
+            igual(o.decode(), "n%d\n" % (i - 20))
+
+
+def t_raro_sesenta_partes():
+    c = Caso("sesenta", archivos={"x": "x"})
+    cod, o, e = c("partir", "--cpus", "1", "--memoria", "20M", "--partes", "60", "--todo", "echo P{parte}")
+    igual(cod, 0, o[-800:] + e)
+    igual(sorted(int(x) for x in re.findall(r"\| P(\d+)", o)), list(range(1, 61)))
+
+
+def t_raro_muchas_conexiones_a_la_vez():
+    """sshd rechaza algunas al azar: no hay que dar la PC por apagada."""
+    c = Caso("rechazo", pcs="d", archivos={"x": "x"})
+    envs = [{**c.env, "ENJAMBRE_DATOS": str(c.dir / ("datos%d" % i))} for i in range(25)]     # cada uno mide por su lado
+    ps = [subprocess.Popen([str(RAIZ / "bin/enjambre"), "estado"], cwd=c.p, env=x, stdout=subprocess.PIPE, text=True) for x in envs]
+    malas = [o for o in (p.communicate(timeout=90)[0] for p in ps) if "no contesta" in o]
+    assert not malas, "%d de 25: %s" % (len(malas), malas[0])
+
+
+def t_raro_pedidos_mal_hechos():
+    c = Caso("mal", archivos={"x": "x"})
+    for args in (["correr"], ["correr", ""], ["correr", "--"], ["correr", "--cpus", "0", "true"], ["correr", "--en", "nadie", "true"],
+                 ["correr", "--memoria", "mucho", "true"], ["correr", "--limite", "1x", "true"],
+                 ["correr", "--puerto", "99999", "true"], ["correr", "--raiz", "/no/existe", "true"],
+                 ["partir", "echo {}", "--lista", "no-existe.txt"], ["partir", "echo {}", "--archivos", "/etc/*"],
+                 ["partir", "echo {}", "--archivos", "*.nada"], ["partir", "echo", "--valores", "a,b"],
+                 ["partir", "echo {parte}", "--partes", "-3"], ["partir", "echo {desde}", "--rango", "5-1"],
+                 ["partir", "echo {desde}", "--rango", "1-9999999"],
+                 ["blender", "no.blend", "--cuadros", "1-2"], ["ver", "99999"], ["ver", "9" * 30], ["cancelar", "77"],
+                 ["pc", "agregar", "a b"], ["pc", "agregar", "x", "--ssh", "-oProxyCommand=x"], ["pc", "agregar", "sim-a"],
+                 ["pc", "agregar", "z", "--ssh", "dev@algo:2222"],
+                 ["pc", "quitar", "nadie"], ["pc", "agregar"], ["limpiar", "--dias", "x"], ["tests"], ["panel", "--puerto", "1"]):
+        cod, o, e = sin_traza(c, *args)
+        assert cod in (1, 2) and e.strip(), "%s: %r" % (args, (cod, o, e))
+    for ini, dice in (("sin seccion\n", "enjambre.ini"), ("[proyecto]\ncpus = 1\ncpus = 2\n", "enjambre.ini"),
+                      ("[proyecto]\ncpus = ocho\n", "cpus"), ("[proyecto]\nexcluri = videos\n", "excluri"),
+                      ("[proyecto]\nmemoria = 4 gigas\n", "memoria"), ("[otra]\nx = 1\n", "proyecto")):
+        c.escribir(".enjambre.ini", ini)
+        cod, o, e = sin_traza(c, "correr", "--en", "sim-a", "true")
+        assert cod == 2 and dice in e, (ini, cod, o, e)
+    os.unlink(c.p / ".enjambre.ini")
+    cfg = c.dir / "cfg/config.ini"
+    bueno = cfg.read_text()
+    for malo in (bueno + bueno, "basura\n", "[pc a b;c]\n", "[pc x]\nssh = x\nmax_cpus = muchas\n"):
+        cfg.write_text(malo)
+        cod, o, e = sin_traza(c, "estado")
+        assert cod == 2 and "config.ini" in e or "nombre" in e, (malo[:40], cod, o, e)
+    cfg.write_text("")
+    cod, o, e = sin_traza(c, "correr", "true")
+    assert cod and "PC" in e, (cod, o, e)
+
+
+def t_raro_ssh_config_ajena():
+    """Lo que alguien puede tener en ~/.ssh/config no tiene que romper nada."""
+    puerto = 30000 + os.getpid() % 9000
+    c = Caso("sshraro", pcs="a", archivos={"x": "x"}, ssh_extra=(
+        "Host sim-*\n ControlMaster auto\n ControlPath %s/mux-%%C\n ControlPersist 60\n RequestTTY force\n"
+        " RemoteCommand bash\n LocalForward %d localhost:22\n" % (TMP, puerto)))
+    cod, o, e = c("correr", "--cpus", "1", "printf 'a\\nb\\n'; cat x")
+    igual((cod, o), (0, "a\nb\nx"), e)
+    igual(list(TMP.glob("mux-*")), [], "usó la conexión compartida, que se cuelga con los cortes")
+
+
+def t_raro_shell_ruidoso_y_nvm():
+    en_pc("d", "echo 'echo HOLA DESDE BASHRC' > ~/.noise; mkdir -p ~/.nvm/bin; "
+               "echo 'export PATH=$HOME/.nvm/bin:$PATH' > ~/.nvm/nvm.sh; "
+               "printf '#!/bin/sh\\necho con-nvm\\n' > ~/.nvm/bin/solo-nvm; chmod +x ~/.nvm/bin/solo-nvm")
+    c = Caso("nvm", pcs="d", archivos={"x": "x"})
+    sh("docker", "exec", MARCA + "-d", "mv", "/usr/local/bin/node", "/usr/local/bin/node.no")
+    try:
+        cod, o, e = c("correr", "--cpus", "1", "solo-nvm")
+        igual((cod, o), (0, "con-nvm\n"), e)
+    finally:
+        sh("docker", "exec", MARCA + "-d", "mv", "/usr/local/bin/node.no", "/usr/local/bin/node")
+
+
+def t_raro_comando_larguisimo():
+    """Más de 128 KB no entran como argumento de un programa."""
+    c = Caso("largo", archivos={"lista": "archivo-de-prueba " * 12000})
+    cod, o, e = c("partir", "--cpus", "1", "--memoria", "100M", "--lista", "lista", "--todo", "echo {} | wc -w")
+    assert cod == 0 and "| 12000" in o, (cod, o[-300:], e[-500:])
+
+
+def t_raro_sin_memoria():
+    c = Caso("oom", pcs="d", archivos={"x": "x"})
+    cod, o, e = c("correr", "--cpus", "1", "python3 -c \"x = b'x' * (4 * 10**9); print('NO')\"")
+    assert cod == 137 and "NO" not in o and "memoria" in e, (cod, o, e)
+    igual(c("correr", "--cpus", "1", "echo sigue")[:2], (0, "sigue\n"))
+
+
+def t_raro_matan_al_que_la_maneja():
+    c = Caso("matado", pcs="ab", archivos={"x": "x"}, ajustes={"a": "preferencia = 50\n"})
+    p = c.abrir("correr", "--cpus", "1", "hostname; exec -a matado-sleep sleep 4")
+    hasta(lambda: en_pc("a", "pgrep -f matado-sleep"), que="arrancar en a")
+    time.sleep(1)
+    en_pc("a", "kill -9 $(ps -o ppid= -p $(pgrep -f matado-sleep | head -1))")
+    o, e = p.communicate(timeout=60)
+    igual((p.returncode, o.decode().split()), (0, ["sim-a", "sim-b"]), e.decode())
+    igual(en_pc("a", "pgrep -f matado-sleep"), "", "quedó corriendo suelta en la primera")
+
+
+def t_raro_solo_esta_pc():
+    archivos = {"requirements.txt": "", ".enjambre.ini": "[proyecto]\npreparar = no\n"}
+    for i in range(4):
+        archivos["t%d.test.js" % i] = "require('node:test')('x',()=>{require('fs').mkdirSync('cob',{recursive:true});require('fs').writeFileSync('cob/%d','1')})" % i
+    archivos["package.json"] = '{"scripts":{"test":"node --test"}}'
+    c = Caso("solaesta", pcs="", local=True, archivos=archivos)
+    cod, o, e = c("tests", "--cpus", "1", "--partes", "2", "--traer", "cob")
+    igual(cod, 0, o + e)
+    igual(len(list(c.p.glob("enjambre-resultados/*/parte-2/cob/*"))) > 0, True, o)
+    p = c.abrir("correr", "--cpus", "1", "sleep 6543")
+    hasta(lambda: subprocess.run(["pgrep", "-f", "^sleep 6543"], stdout=subprocess.DEVNULL).returncode == 0, que="arrancar")
+    p.kill()
+    p.communicate()
+    hasta(lambda: subprocess.run(["pgrep", "-f", "^sleep 6543"], stdout=subprocess.DEVNULL).returncode, 15, "que muera")
+
+
+def t_raro_una_sola_pc_vuelve_tarde():
+    """Con una sola PC, el segundo intento va a la misma: no se tiene que enganchar con el primero."""
+    red = Wifi("d")
+    c = Caso("tarde", pcs="d", archivos={"x": "x"}, redes={"d": red}, tolerancia=10)
+    p = c.abrir("correr", "--cpus", "1", "echo v >> ~/veces-tarde; echo intento-$(wc -l < ~/veces-tarde); sleep 7; echo FIN")
+    hasta(lambda: en_pc("d", "cat ~/veces-tarde"), que="arrancar")
+    red.mudo = True
+    time.sleep(22)
+    red.volver()
+    o, e = p.communicate(timeout=90)
+    igual((p.returncode, o.decode().split()), (0, ["intento-1", "intento-2", "FIN"]), e.decode())
+
+
+def t_raro_grupo_cerrado():
+    """enjambre partir ... | head"""
+    c = Caso("grupohead", archivos={"x": "x"})
+    p = c.abrir("partir", "--cpus", "1", "--memoria", "50M", "--partes", "8", "--todo", "echo {parte}; exec -a grupo-head sleep 40")
+    p.stdout.readline()
+    p.stdout.close()
+    p.wait(25)
+    hasta(lambda: not en_pc("a", "pgrep -f grupo-head") and not en_pc("b", "pgrep -f grupo-head"), 15, "que se corten todas")
+
+
+def t_raro_misma_pc_dos_veces():
+    c = Caso("misma", pcs="a", archivos={"x": "x"})
+    cod, o, e = c("pc", "agregar", "repetida", "--ssh", "sim-a", "--opciones-ssh", "-F %s" % (TMP / "ssh"))
+    assert cod == 1 and "misma PC que «sim-a»" in o, (cod, o, e)
+    igual(c("pc", "quitar", "repetida")[0], 0)
+    cod, o, e = c("pc", "agregar", "otra", "--ssh", "sim-b", "--opciones-ssh", "-F %s" % (TMP / "ssh"))
+    assert cod == 0 and "MB/s" in o, (cod, o, e)
+
+
+def t_raro_puerto_ocupado():
+    import socket
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    s.listen()
+    c = Caso("ocupado", pcs="a", archivos={"x": "x"})
+    cod, o, e = c("correr", "--cpus", "1", "--puerto", "%d:3000" % s.getsockname()[1], "echo CORRIO")
+    s.close()
+    assert cod == 2 and "puerto" in e and "CORRIO" not in o, (cod, o, e)
 
 
 def t_zz_pc_apagada_y_congelada():

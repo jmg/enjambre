@@ -25,13 +25,15 @@ class Grupo:
         with self.candado:
             if pc.nombre not in self.copias:
                 n = base.tomar_copia(pc.nombre, self.proy.clave, uid)
-                self.copias[pc.nombre] = {"n": n, "lista": False, "candado": threading.Lock()}
+                self.copias[pc.nombre] = {"n": n, "lista": False, "rota": None, "candado": threading.Lock()}
             return self.copias[pc.nombre]
 
-    def perder(self, pc):
+    def perder(self, pc, c):
+        """Solo si sigue siendo la misma: otra parte puede haber empezado una nueva."""
         with self.candado:
-            c = self.copias.pop(pc.nombre, None)
-        if c:
+            if c is None or self.copias.get(pc.nombre) is not c:
+                return
+            del self.copias[pc.nombre]
             base.soltar_copia(pc.nombre, self.proy.clave, c["n"])
 
     def soltar(self):
@@ -48,7 +50,7 @@ class Ejecutor:
         self._avisar = avisar or (lambda texto: None)
         self.cancelar = threading.Event()
         self.registro = None
-        self._visto, self._corte = 0, False
+        self._visto, self._corte, self._c = 0, False, None
 
     def avisar(self, texto):
         if self.registro:
@@ -104,7 +106,7 @@ class Ejecutor:
             time.sleep(0.5)
 
     def _spec(self, t, pc, dir_, comando, uid=None):
-        return {"uid": uid or t["uid"], "dir": dir_, "cmd": comando, "cpus": t["cpus"],
+        return {"uid": uid or base.uid_alla(t), "dir": dir_, "cmd": comando, "cpus": t["cpus"],
                 "memoria": t["memoria"], "gpu": bool(t["gpu"]), "limite": t["opciones"].get("limite"),
                 "login": not pc.local, "antes": pc.antes, "quien": socket.gethostname(),
                 "nombre": self.proy.raiz.name, "env": {
@@ -114,45 +116,63 @@ class Ejecutor:
         base.poner(self.id, usada=m["usada"], pico=max(m["pico"], base.tarea(self.id)["pico"]))
 
     def _copiar(self, pc, t, c):
+        """La primera parte que llega copia y prepara; las demás esperan y usan lo mismo."""
         with c["candado"]:
+            if c["rota"]:
+                raise c["rota"]
             if c["lista"]:
                 return
-            self.avisar("copiando a %s" % pc.nombre)
-            inicio = time.monotonic()
-            bytes_ = copia.llevar(pc, self.proy, c["n"], self.cortar, self.avisar)
-            self.avisar("copiado: %.1f MB nuevos en %.1f s" % (bytes_ / 1e6, time.monotonic() - inicio))
-            comando, huella = copia.preparacion(self.proy)
-            if comando and t["opciones"].get("preparar", True):
-                base.poner(self.id, estado="preparando")
-                spec = self._spec(t, pc, copia.carpeta(self.proy, c["n"]),
-                                  copia.comando_preparar(comando, huella))
-                spec["limite"] = 1800
-                cola = []
+            try:
+                self._copiar_ya(pc, t, c)
+            except (red.Perdida, Error) as e:
+                c["rota"] = e
+                raise
 
-                def guardar(_, datos):
-                    self.registro.write(datos)
-                    cola.append(datos)
-                    del cola[:-40]
-                    if b"Instalando dependencias" in datos:
-                        self._avisar("instalando dependencias en %s (solo la primera vez)" % pc.nombre)
-                fin = red.correr(pc, spec, guardar, self._medida, self.cortar, self.avisar)
-                if fin["motivo"] == "cancelada":
-                    raise Cancelada
-                if fin["codigo"]:
-                    self.mostrar("e", b"".join(cola)[-3000:])
-                    raise Error("No se pudieron instalar las dependencias en %s (código %s)."
-                                % (pc.nombre, fin["codigo"]))
-            c["lista"] = True
+    def _copiar_ya(self, pc, t, c):
+        solas = base.hubo_cortes(pc.tolerancia + 30) and base.huerfanas(
+            pc.nombre, red.medidas([pc], fresca=0)[0].get(pc.nombre))
+        if solas:
+            self.avisar("corto en %s lo que quedó de una tarea anterior" % pc.nombre)
+            red.cortar_alla(pc, solas)
+        self.avisar("copiando a %s" % pc.nombre)
+        inicio = time.monotonic()
+        bytes_ = copia.llevar(pc, self.proy, c["n"], self.cortar, self.avisar)
+        self.avisar("copiado: %.1f MB nuevos en %.1f s" % (bytes_ / 1e6, time.monotonic() - inicio))
+        comando, huella = copia.preparacion(self.proy)
+        if comando and t["opciones"].get("preparar", True):
+            base.poner(self.id, estado="preparando")
+            spec = self._spec(t, pc, copia.carpeta(self.proy, c["n"]),
+                              copia.comando_preparar(comando, huella), base.uid_alla(t, True))
+            spec["limite"] = 1800
+            cola = []
+
+            def guardar(_, datos):
+                self.registro.write(datos)
+                cola.append(datos)
+                del cola[:-40]
+                if b"Instalando dependencias" in datos:
+                    self._avisar("instalando dependencias en %s (solo la primera vez)" % pc.nombre)
+            fin = red.correr(pc, spec, guardar, self._medida, self.cortar, self.avisar)
+            if fin["motivo"] == "cancelada":
+                raise Cancelada
+            if fin["motivo"] == "sin contacto":
+                raise red.Perdida("se cortó la conexión")
+            if fin["codigo"]:
+                self.mostrar("e", b"".join(cola)[-3000:])
+                raise Error("No se pudieron instalar las dependencias en %s (código %s)."
+                            % (pc.nombre, fin["codigo"]))
+        c["lista"] = True
 
     def _intento(self, pc, t):
-        o = t["opciones"]
+        o, self._c = t["opciones"], None
         if pc.local:
             c, dir_ = None, str(self.proy.raiz)
         elif o.get("sin_copiar"):
             c, dir_ = None, ""
         else:
-            c = self.grupo.lugar(pc, t["uid"])
+            c = self._c = self.grupo.lugar(pc, t["uid"])
             dir_ = copia.carpeta(self.proy, c["n"])
+            antes = self._foto() if o.get("vivo") else None     # antes de copiar: así no se pierde ningún cambio
             self._copiar(pc, t, c)
         spec = self._spec(t, pc, os.path.normpath(os.path.join(dir_, self.proy.subcarpeta))
                           if dir_ else "", t["comando"])
@@ -160,13 +180,15 @@ class Ejecutor:
         base.poner(self.id, estado="corriendo")
         self.avisar("corriendo en %s" % pc.nombre)
         parar, tunel = threading.Event(), None
+        for aca, alla in o.get("puertos") or [] if pc.local else []:
+            self.avisar("le tocó a esta PC: está en http://localhost:%d" % alla)
         try:
             if not pc.local and o.get("puertos"):
                 tunel = threading.Thread(target=self._cuidar_tunel, daemon=True,
                                          args=(pc, o["puertos"], self._tunel(pc, o["puertos"]), parar))
                 tunel.start()
             if c and o.get("vivo"):
-                threading.Thread(target=self._vivo, args=(pc, c["n"], parar), daemon=True).start()
+                threading.Thread(target=self._vivo, args=(pc, c["n"], parar, antes), daemon=True).start()
             fin = red.correr(pc, spec, self._salida, self._medida, self.cortar, self.avisar)
         finally:
             parar.set()
@@ -181,11 +203,17 @@ class Ejecutor:
             fin["codigo"] = 124
         elif fin["motivo"]:
             self.avisar(fin["motivo"])
+        elif fin["codigo"] == 137:
+            self.avisar("la mató el sistema (código 137): casi siempre es que faltó memoria")
+        destino = self.proy.raiz / o["traer_a"] if o.get("traer_a") else None
+        faltan = []
         if c and o.get("traer"):
             base.poner(self.id, estado="trayendo")
-            destino = self.proy.raiz / o["traer_a"] if o.get("traer_a") else None
-            for ruta in copia.traer(pc, self.proy, c["n"], o["traer"], destino, self.cortar, self.avisar):
-                self.avisar("no hay «%s» para traer" % ruta)
+            faltan = copia.traer(pc, self.proy, c["n"], o["traer"], destino, self.cortar, self.avisar)
+        elif pc.local and destino:
+            faltan = copia.juntar(self.proy, o["traer"], destino)
+        for ruta in faltan:
+            self.avisar("no hay «%s» para traer" % ruta)
         return fin
 
     def _cuidar_tunel(self, pc, puertos, p, parar):
@@ -200,7 +228,7 @@ class Ejecutor:
         p.wait()
 
     def _tunel(self, pc, puertos):
-        orden = red.ssh(pc) + ["-N", "-o", "ExitOnForwardFailure=yes"]
+        orden = red.ssh(pc, tunel=True) + ["-N", "-o", "ExitOnForwardFailure=yes"]
         for aca, alla in puertos:
             orden += ["-L", "127.0.0.1:%d:127.0.0.1:%d" % (aca, alla)]
         p = subprocess.Popen(orden + [pc.ssh], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -212,29 +240,37 @@ class Ejecutor:
             self.avisar("abierto en http://localhost:%d" % aca)
         return p
 
-    def _vivo(self, pc, n, parar):
-        """Vuelve a copiar cuando cambia algo, para trabajar con recarga automática."""
-        def foto():
-            f = set()
-            fuera = set(copia.NUNCA)
-            for d, carpetas, archivos in os.walk(self.proy.raiz):
-                carpetas[:] = [x for x in carpetas if x not in fuera]
-                for a in archivos:
-                    try:
-                        s = os.stat(os.path.join(d, a))
-                        f.add((d, a, s.st_mtime_ns, s.st_size))
-                    except OSError:
-                        pass
-            return f
-        antes = foto()
+    def _foto(self):
+        archivos_, carpetas_ = {}, set()
+        fuera = set(copia.NUNCA)
+        for d, carpetas, archivos in os.walk(self.proy.raiz):
+            carpetas[:] = [x for x in carpetas if x not in fuera]
+            rel = os.path.relpath(d, self.proy.raiz)
+            carpetas_ |= {os.path.normpath(os.path.join(rel, x)) for x in carpetas}
+            for a in archivos:
+                try:
+                    s = os.lstat(os.path.join(d, a))
+                    archivos_[os.path.normpath(os.path.join(rel, a))] = s.st_mtime_ns, s.st_size
+                except OSError:
+                    pass
+        return archivos_, carpetas_
+
+    def _vivo(self, pc, n, parar, antes):
+        """Vuelve a copiar cuando cambia algo, para trabajar con recarga automática.
+
+        Allá solo se borra lo que se borró acá: lo que creó el servidor (su base, lo que
+        compiló) tiene que quedar.
+        """
         while not parar.wait(1):
-            ahora = foto()
+            ahora = self._foto()
             if ahora != antes:
                 try:
-                    copia.llevar(pc, self.proy, n)
+                    copia.llevar(pc, self.proy, n, borrar=False)
+                    if antes[0].keys() - ahora[0].keys() or antes[1] - ahora[1]:
+                        copia.borrar_alla(pc, self.proy, n, antes[0].keys() - ahora[0].keys(), antes[1] - ahora[1])
                     antes = ahora
                     self.avisar("cambios copiados a %s" % pc.nombre)
-                except (red.Perdida, Error) as e:
+                except (red.Perdida, Error, subprocess.TimeoutExpired) as e:
                     self.avisar(str(e))
 
     def correr(self):
@@ -255,9 +291,17 @@ class Ejecutor:
                 except red.Perdida as e:
                     if self.cortar():
                         raise Cancelada
-                    self.grupo.perder(pc)
-                    red.marcar_caida(pc, str(e))
+                    self.grupo.perder(pc, self._c)
                     o = t["opciones"]
+                    if isinstance(e, red.SinLugar):
+                        self.avisar("%s: %s" % (pc.nombre, e))
+                        o["excluir"] = sorted(set(o.get("excluir", [])) | {pc.nombre})
+                        if o.get("en") or not reparto.permitidas(base.pedido(t), pcs()):
+                            nota = "%s: %s" % (pc.nombre, e)
+                            break
+                        base.poner(self.id, estado="espera", pc=None, opciones=json.dumps(o))
+                        continue
+                    red.marcar_caida(pc, str(e))
                     self.avisar("se perdió %s: %s" % (pc.nombre, e))
                     if t["intentos"] > o.get("reintentos", 2):
                         codigo, nota = 75, "se perdió la PC: %s" % e

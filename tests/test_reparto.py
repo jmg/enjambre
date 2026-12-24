@@ -1,11 +1,13 @@
 import json
 import os
+import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from enjambre import config, copia, partir, reparto
+from enjambre import base, config, copia, partir, reparto
 from enjambre.config import PC, Error
 
 
@@ -113,6 +115,50 @@ class Carpeta(unittest.TestCase):
             with self.subTest(script):
                 self.assertEqual(self.partes(script), ("npm test", ["npm test"]))
 
+    def test_pretest_corre_en_cada_parte(self):
+        for i in range(3):
+            self.poner("a%d.test.js" % i)
+        self.poner("package.json", json.dumps({"scripts": {"pretest": "x", "test": "vitest run"}}))
+        self.assertEqual(partir.partes_de_tests(self.d, 2, ["-t", "a b"], 2)[1][1],
+                         "npm run pretest && vitest run --passWithNoTests --shard=2/2 -t 'a b'")
+        self.assertEqual(partir.partes_de_tests(self.d, 1, [], 1)[1], ["npm run pretest && vitest run"])
+        self.poner("package.json", json.dumps({"scripts": {"test": "vitest run", "posttest": "x"}}))
+        self.assertEqual(partir.partes_de_tests(self.d, 2, ["-t", "x"], 2)[1], ["npm test -- -t x"])
+
+    def test_go_no_da_bien_si_no_pudo_listar(self):
+        self.poner("go.mod", "module x")
+        for x in "abc":
+            self.poner(x + "/x_test.go")
+        for falso, codigo, sale in (("exit 1", 1, ""), ("[ $1 = list ] && printf 'x/a\\nx/b\\nx/c\\n' || echo $@", 0, "test x/b\ntest x/a x/c\n")):
+            self.poner("bin/go", "#!/bin/sh\n" + falso)
+            (self.d / "bin/go").chmod(0o755)
+            r = [subprocess.run(["bash", "-c", x], stdout=subprocess.PIPE, text=True, env={
+                "PATH": "%s:%s" % (self.d / "bin", os.environ["PATH"])}) for x in partir.partes_de_tests(self.d, 2, [], 2)[1]]
+            self.assertEqual(({x.returncode for x in r}, "".join(x.stdout for x in r)), ({codigo}, sale))
+
+    def test_monorepo_se_instala_una_vez(self):
+        self.poner("web/package.json", '{"dependencies": {"a": "1"}}')
+        for raiz in ('{"workspaces": ["web"]}', '{}'):
+            self.poner("package.json", raiz)
+            self.poner("package-lock.json", "{}")
+            comando = copia.preparacion(config.Proyecto(self.d))[0]
+            self.assertEqual("cd web" in comando, "workspaces" not in raiz)
+
+    def test_nombres_que_no_son_utf8(self):
+        self.assertEqual(partir.citar(os.fsdecode(b"a'\\\xf1")), "$'a\\047\\134\\361'")
+        self.assertEqual(partir.citar("ñandú x"), "'ñandú x'")
+        partir.legible(os.fsdecode(b"\xf1")).encode("utf-8")
+
+    def test_quejas_de_rsync(self):
+        for quien in ("[sender] ", "[generator] ", ""):         # las versiones viejas no dicen quién
+            self.assertEqual(copia.problemas(
+                'rsync: %sopendir "/p/priv" failed: Permission denied (13)\n'
+                'rsync: %sopendir "/home/x/.enjambre/c0/pg" failed: Permission denied (13)\n'
+                'rsync error: some files/attrs were not transferred (code 23)' % (quien, quien), Path("/p")),
+                (["priv"], True, []))
+        grave = 'rsync: [receiver] mkstemp "/home/x/a.Xy" failed: Permission denied (13)'
+        self.assertEqual(copia.problemas(grave, Path("/p")), ([], False, [grave]))
+
     def test_no_mas_partes_que_archivos(self):
         self.assertEqual(len(self.partes("vitest run", 50)[1]), 5)
 
@@ -149,6 +195,24 @@ class Carpeta(unittest.TestCase):
             config.proyecto(self.d)
 
 
+class Cola(unittest.TestCase):
+    def test_que_cuenta_como_ocupado(self):
+        """La medida puede ser de hace unos segundos y traer tareas propias que ya terminaron."""
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(config, "DIR_DATOS", Path(d)):
+            uids = {}
+            for estado in ("corriendo", "lista", "fallo", "cancelada"):
+                id_ = base.crear("x", config.Proyecto(Path(d)), cpus=2)
+                base.poner(id_, estado=estado, pc="a", intentos=1, termino=None if estado == "corriendo" else time.time())
+                uids[estado] = base.uid_alla(base.tarea(id_))
+            medida_ = {"activos": [{"uid": u, "cpus": 2, "memoria": 1, "gpu": False} for u in [*uids.values(), "ajena-1"]]}
+            with base.abrir() as con:
+                r = base.reservas(con, {"a": medida_})["a"]
+            self.assertEqual(sorted(x["uid"] for x in r),
+                             sorted([uids["corriendo"].split("-")[0], uids["cancelada"], "ajena-1"]))
+            self.assertEqual(base.huerfanas("a", medida_), [uids["lista"], uids["fallo"], uids["cancelada"]])
+            self.assertTrue(base.hubo_cortes(60))
+
+
 class Textos(unittest.TestCase):
     def test_memoria(self):
         self.assertEqual([config.megas(x) for x in ("4G", "512M", "2048", "1,5g")], [4096, 512, 2048, 1536])
@@ -156,7 +220,7 @@ class Textos(unittest.TestCase):
             config.megas("mucho")
 
     def test_nombres_peligrosos(self):
-        for malo in ("-oProxyCommand=x", "a b", "a;b"):
+        for malo in ("-oProxyCommand=x", "a b", "a;b", "ana@pc:2222"):
             with self.assertRaises(Error):
                 config._ssh_valido(malo)
 

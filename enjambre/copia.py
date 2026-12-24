@@ -4,14 +4,17 @@ En la otra PC todo va a ~/.enjambre/proyectos/<proyecto>/cN. Nunca se escribe en
 carpetas de proyectos que esa PC ya tenga.
 """
 import hashlib
+import json
 import os
 import re
 import shlex
+import signal
 import subprocess
+import threading
 import time
 
 from .config import Error
-from .red import insistir, ssh
+from .red import SinLugar, insistir, ssh
 
 class Cortada(Exception):
     """Se canceló mientras no había conexión."""
@@ -53,13 +56,31 @@ def _rsync(pc, args, cortar=None, avisar=None):
 
     def intento():
         inicio = time.monotonic()
-        r = subprocess.run(orden, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        r = subprocess.Popen(orden, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        tubos = [None, None]
+        hilo = threading.Thread(target=lambda: tubos.__setitem__(slice(None), r.communicate()), daemon=True)
+        hilo.start()
+        while hilo.is_alive():
+            hilo.join(0.2)
+            if cortar and cortar():
+                try:
+                    os.killpg(r.pid, signal.SIGTERM)
+                except OSError:
+                    pass
+                hilo.join(3)
+                raise Cortada
+        r.stdout, r.stderr = tubos
         texto = r.stderr.decode("utf-8", "replace").strip()
         if time.monotonic() - inicio > 20:
             final["avance"] = time.monotonic() - 15     # estuvo copiando hasta hace poco
         if r.returncode in (10, 12, 30, 35, 255):
             lineas = [x for x in texto.splitlines() if not x.startswith("rsync")] or texto.splitlines()
             return "se cortó la copia: " + (lineas or ["sin detalle"])[-1][:200]
+        if r.returncode and re.search(r"No space left on device|Disk quota exceeded", texto):
+            raise SinLugar("no le queda lugar en el disco")
+        if "is your shell clean" in texto:
+            raise Error("%s imprime algo al entrar por SSH y eso rompe la copia. Que «ssh %s true» no muestre nada: "
+                        "suele ser un echo en su ~/.bashrc." % (pc.nombre, pc.ssh))
         final["r"] = r.returncode, r.stdout.decode("utf-8", "replace"), texto
         return None
     empezo = time.monotonic()
@@ -68,15 +89,66 @@ def _rsync(pc, args, cortar=None, avisar=None):
     return final["r"]
 
 
-def llevar(pc, proy, n, cortar=None, avisar=None):
-    destino = carpeta(proy, n)
-    codigo, salida, error = _rsync(pc, [
-        "--delete", "--stats", "--rsync-path=mkdir -p %s && rsync" % shlex.quote(destino),
-        *filtros(proy), "%s/" % proy.raiz, "%s:%s/" % (pc.ssh, destino)], cortar, avisar)
-    if codigo not in (0, 24):       # 24: un archivo se borró mientras copiaba
+def problemas(error, raiz):
+    """De lo que se quejó rsync: (lo que no pudo leer acá, si quedó algo viejo allá, lo grave)."""
+    sin_leer, viejo, grave = [], False, []
+    for x in error.splitlines():
+        if not x.strip() or re.search(r"^rsync error:|^IO error encountered|vanished", x) \
+                or re.search(r"failed to set (times|permissions)|chgrp|chown", x):
+            continue
+        m = re.search(r'(?:send_files failed to open|opendir|readlink_stat\(?) ?"(.*?)"\)?.*Permission denied', x)
+        if m and (m.group(1) + "/").startswith("%s/" % raiz):
+            sin_leer.append(os.path.relpath(m.group(1), str(raiz)))
+        elif re.search(r"delete_file|cannot delete|opendir", x):
+            viejo = True
+        else:
+            grave.append(x)
+    return sin_leer, viejo, grave
+
+
+def llevar(pc, proy, n, cortar=None, avisar=None, borrar=True):
+    """Deja la copia igual a lo de acá. Con borrar=False conserva lo que se haya creado allá."""
+    destino, avisar = carpeta(proy, n), avisar or (lambda texto: None)
+    try:
+        codigo, salida, error = _rsync(pc, [
+            *(["--delete", "--ignore-errors"] if borrar else []), "--stats", "--chmod=u+rwX",
+            "--rsync-path=mkdir -p %s && chmod 700 .enjambre && rsync" % shlex.quote(destino),
+            *filtros(proy), "%s/" % proy.raiz, "%s:%s/" % (pc.ssh, destino)], cortar, avisar)
+    except SinLugar:
+        if borrar:                  # que no le quede el disco lleno con una copia a medias
+            subprocess.run(ssh(pc) + [pc.ssh, "rm -rf -- " + shlex.quote(destino)], stdin=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)
+        raise
+    if codigo == 23:
+        sin_leer, viejo, grave = problemas(error, proy.raiz)
+        if grave:
+            raise Error("No pude copiar el proyecto a %s: %s%s" % (
+                pc.nombre, " / ".join(grave[:3])[:600], "" if "Permission denied" not in grave[0] else
+                "\nQuizá en la copia de allá hay archivos de root, de un contenedor. Se borra con: "
+                "ssh -t %s sudo rm -rf %s" % (pc.ssh, destino)))
+        if sin_leer:
+            avisar("no puedo leer y no copio: %s%s" % (", ".join(sin_leer[:5]), " y %d más" % (len(sin_leer) - 5)
+                                                       if len(sin_leer) > 5 else ""))
+        if viejo:
+            avisar("en la copia de %s quedaron archivos de otro usuario que no puedo borrar" % pc.nombre)
+    elif codigo not in (0, 24):       # 24: un archivo se borró mientras copiaba
         raise Error("No pude copiar el proyecto a %s: %s" % (pc.nombre, error[-400:]))
     m = re.search(r"Total transferred file size: ([\d.,]+)", salida)
     return int(re.sub(r"\D", "", m.group(1))) if m else 0
+
+
+BORRAR = """import json,os,sys
+archivos,carpetas=json.loads(sys.stdin.readline())
+for f,x in [(os.unlink,a) for a in archivos]+[(os.rmdir,c) for c in sorted(carpetas,key=len,reverse=True)]:
+    try: f(os.path.join(sys.argv[1],x))
+    except OSError: pass"""
+
+
+def borrar_alla(pc, proy, n, archivos, carpetas):
+    """Borra de la copia lo que se borró acá, y nada más."""
+    subprocess.run(ssh(pc) + [pc.ssh, "python3 -c %s %s" % (shlex.quote(BORRAR), shlex.quote(carpeta(proy, n)))],
+                   input=json.dumps([sorted(archivos), sorted(carpetas)]).encode() + b"\n",
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
 
 
 def ruta_valida(ruta):
@@ -93,8 +165,11 @@ def traer(pc, proy, n, rutas, destino=None, cortar=None, avisar=None):
         madre = os.path.dirname(ruta)
         aca = (destino or proy.raiz) / madre
         aca.mkdir(parents=True, exist_ok=True)
-        codigo, _, error = _rsync(pc, ["%s:%s/%s" % (pc.ssh, carpeta(proy, n), ruta), "%s/" % aca],
-                                  cortar, avisar)
+        try:
+            codigo, _, error = _rsync(pc, ["%s:%s/%s" % (pc.ssh, carpeta(proy, n), ruta), "%s/" % aca],
+                                      cortar, avisar)
+        except SinLugar:
+            raise Error("No queda lugar en el disco de esta PC para traer «%s»." % ruta)
         if codigo == 23 and "No such file" in error:
             faltan.append(ruta)
         elif codigo not in (0, 24):
@@ -102,25 +177,53 @@ def traer(pc, proy, n, rutas, destino=None, cortar=None, avisar=None):
     return faltan
 
 
+def juntar(proy, rutas, destino):
+    """Como traer(), para una parte que corrió en esta misma PC."""
+    faltan = []
+    for ruta in map(ruta_valida, rutas):
+        hay = [str(x) for x in proy.raiz.glob(ruta)]
+        if not hay:
+            faltan.append(ruta)
+            continue
+        aca = destino / os.path.dirname(ruta)
+        aca.mkdir(parents=True, exist_ok=True)
+        r = subprocess.run(["rsync", "-a", *hay, "%s/" % aca], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        if r.returncode:
+            raise Error("No pude juntar «%s»: %s" % (ruta, r.stderr.decode("utf-8", "replace")[-400:]))
+    return faltan
+
+
+def _varios(raiz):
+    """¿Es un monorepo donde la instalación de la raíz alcanza para todo?"""
+    if (raiz / "pnpm-workspace.yaml").is_file():
+        return True
+    try:
+        return bool(json.loads((raiz / "package.json").read_text("utf-8")).get("workspaces"))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def preparacion(proy):
     """(comando, huella) para instalar dependencias. La huella evita repetirlo."""
     propio = proy.opciones.get("preparar", "").strip()
     if propio.lower() in ("no", "nada"):
         return None, None
-    pasos, archivos = [], []
+    pasos, archivos, varios = [], [], _varios(proy.raiz)
     carpetas = [proy.raiz] + sorted(d for d in proy.raiz.iterdir()
                                     if d.is_dir() and not d.is_symlink() and d.name not in NUNCA
-                                    and not d.name.startswith("."))[:40]
+                                    and not d.name.startswith(".") and os.access(d, os.R_OK | os.X_OK))[:40]
     for d in carpetas:
         rel = os.path.relpath(d, proy.raiz)
         aca = []
 
         def hay(nombre):
-            if (d / nombre).is_file():
+            if os.path.isfile(d / nombre) and os.access(d / nombre, os.R_OK):
                 archivos.append(d / nombre)
                 return True
             return False
-        if hay("package-lock.json") or hay("npm-shrinkwrap.json"):
+        if varios and d != proy.raiz:
+            pass
+        elif hay("package-lock.json") or hay("npm-shrinkwrap.json"):
             aca.append("npm ci --no-audit --no-fund")
         elif hay("pnpm-lock.yaml"):
             aca.append("npx --yes pnpm install --frozen-lockfile")

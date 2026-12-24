@@ -1,6 +1,7 @@
 """Un trabajo grande en partes, cada una en la PC que tenga lugar."""
 import json
 import math
+import os
 import re
 import shlex
 import sys
@@ -14,6 +15,8 @@ from .copia import NUNCA
 from .ejecutar import Ejecutor, Grupo
 
 A_LA_VEZ = 24
+MUCHAS = 5000
+GUARDAR = 1 << 20       # lo último de cada parte, para mostrarlo si falla
 
 
 def rellenar(comando, **valores):
@@ -21,6 +24,20 @@ def rellenar(comando, **valores):
     for clave, valor in valores.items():
         comando = comando.replace("{%s}" % ("" if clave == "valor" else clave), str(valor))
     return comando
+
+
+def citar(texto):
+    """Como shlex.quote, y además sirve para nombres de archivo que no son UTF-8."""
+    crudo = os.fsencode(texto)
+    try:
+        crudo.decode("utf-8")
+        return shlex.quote(texto)
+    except UnicodeDecodeError:
+        return "$'%s'" % "".join(chr(b) if 32 <= b < 127 and b not in b"\\'" else "\\%03o" % b for b in crudo)
+
+
+def legible(texto):
+    return os.fsencode(texto).decode("utf-8", "replace").replace("\n", " ")
 
 
 def rango(texto, bloque):
@@ -31,9 +48,11 @@ def rango(texto, bloque):
     return [(i, min(b, i + bloque - 1)) for i in range(a, b + 1, bloque)]
 
 
-def pcs_utiles(pedido):
+def pcs_utiles(pedido, avisar):
     """Cuántas PCs contestan y podrían con el pedido."""
-    buenas, _ = red.medidas(pcs())
+    buenas, errores = red.medidas(pcs())
+    for x in errores.items():
+        avisar("sin contar %s: %s" % x)
     n = sum(1 for p in reparto.permitidas(pedido, pcs()) if p.nombre in buenas
             and not reparto.imposible(pedido, reparto.capacidad(p, buenas[p.nombre], [])))
     return max(1, n)
@@ -48,7 +67,7 @@ def _archivos(raiz, patron):
             if x.is_symlink():
                 continue
             if x.is_dir():
-                if x.name not in NUNCA and not x.name.startswith("."):
+                if x.name not in NUNCA and not x.name.startswith(".") and os.access(x, os.R_OK | os.X_OK):
                     pila.append(x)
             elif re.search(patron, x.name):
                 salida.append(x)
@@ -73,26 +92,27 @@ def detectar_tests(carpeta):
             datos = json.loads((carpeta / "package.json").read_text("utf-8"))
         except ValueError as e:
             raise Error("package.json no se puede leer: %s" % e)
-        s = (datos.get("scripts") or {}).get("test", "").strip()
+        guiones = datos.get("scripts") or {}
+        s, previo = guiones.get("test", "").strip(), "npm run pretest && " if guiones.get("pretest") else ""
         if s and "no test specified" not in s:
             n = _archivos(carpeta, js)
-            simple = not re.search(r"&&|\|\||[;|><`]|\$\(", s)
+            simple = not re.search(r"&&|\|\||[;|><`]|\$\(", s) and not guiones.get("posttest")
             if simple and re.search(r"(^|\s)vitest(\s|$)", s):
                 if not re.search(r"vitest\s+(run|related)", s):
                     s = re.sub(r"(^|\s)vitest(\s+watch)?(?=\s|$)", r"\1vitest run", s, count=1)
-                return "vitest", s + " --passWithNoTests --shard={parte}/{partes}", s, n
+                return "vitest", previo + s + " --passWithNoTests --shard={parte}/{partes}", previo + s, n
             if simple and re.search(r"(^|\s)jest(\s|$)", s):
                 s = re.sub(r"\s--watch(All)?(?=\s|$)", "", s)
-                return "jest", s + " --passWithNoTests --shard={parte}/{partes}", s, n
+                return "jest", previo + s + " --passWithNoTests --shard={parte}/{partes}", previo + s, n
             if simple and re.search(r"(^|\s)playwright test(\s|$)", s):
-                return "playwright", s + " --pass-with-no-tests --shard={parte}/{partes}", s, n
+                return "playwright", previo + s + " --pass-with-no-tests --shard={parte}/{partes}", previo + s, n
             if simple and re.search(r"(^|\s)node\s(.*\s)?--test(\s|$)", s):
-                return "node --test", re.sub(r"(^|\s)node\s", r"\1node --test-shard={parte}/{partes} ",
-                                             s, count=1), s, n
-            return "npm test", None, "npm test", n
+                return "node --test", previo + re.sub(
+                    r"(^|\s)node\s", r"\1node --test-shard={parte}/{partes} ", s, count=1), previo + s, n
+            return "npm test", None, "npm test --", n
     if (carpeta / "go.mod").exists():
         paquetes = {a.parent for a in _archivos(carpeta, r"_test\.go$")}
-        return "go test", ("p=$(go list ./... | awk 'NR % {partes} == {parte} - 1'); "
+        return "go test", ("l=$(go list ./...) || exit 1; p=$(echo \"$l\" | awk 'NR % {partes} == {parte} - 1'); "
                            "[ -z \"$p\" ] || go test $p"), "go test ./...", sorted(paquetes)
     if (carpeta / "Cargo.toml").exists():
         return "cargo test", None, "cargo test", []
@@ -108,9 +128,9 @@ def partes_de_tests(carpeta, partes, extra, util):
     extra = "".join(" " + shlex.quote(x) for x in extra)
     partes = min(partes or (util * 2 if util > 1 else 1), max(1, len(archivos)))
     if molde is None or partes < 2:
-        return nombre, [entero + extra]
+        return nombre, [(entero + extra) if extra or not entero.endswith(" --") else entero[:-3]]
     if nombre == "pytest":
-        return nombre, [entero + " " + " ".join(shlex.quote(str(a.relative_to(carpeta))) for a in g) + extra
+        return nombre, [entero + " " + " ".join(citar(str(a.relative_to(carpeta))) for a in g) + extra
                         for g in repartir_por_peso(archivos, partes)]
     return nombre, [rellenar(molde, parte=i, partes=partes) + extra for i in range(1, partes + 1)]
 
@@ -120,6 +140,9 @@ def partes_de_tests(carpeta, partes, extra, util):
 def correr_grupo(proy, partes, opciones, *, cpus, memoria, gpu, prioridad, todo=False, frenar=False,
                  separar=None, cancelar=None, decir=print):
     """partes: [(etiqueta, comando)]. Devuelve el código: 0 si todas salieron bien."""
+    if len(partes) > MUCHAS:
+        raise Error("Son %d partes, y el máximo es %d. Juntá varias en cada una (con --rango: --bloque)." % (
+            len(partes), MUCHAS))
     grupo, inicio, candado = Grupo(proy), time.time(), threading.Lock()
     cancelar = cancelar or threading.Event()
     nombre_grupo = "g%x" % time.time_ns()
@@ -142,6 +165,8 @@ def correr_grupo(proy, partes, opciones, *, cpus, memoria, gpu, prioridad, todo=
         def mostrar(canal, datos):
             if not todo:
                 guardado.append(datos)
+                while len(guardado) > 1 and sum(map(len, guardado[1:])) > GUARDAR:
+                    del guardado[0]
                 return
             *lineas, resto[canal] = (resto[canal] + datos).split(b"\n")
             with candado:
@@ -177,8 +202,14 @@ def correr_grupo(proy, partes, opciones, *, cpus, memoria, gpu, prioridad, todo=
         return codigo
 
     try:
+        def cuidada(par):
+            try:
+                return una(par)
+            except BaseException:
+                cancelar.set()          # por ejemplo, cerraron la salida: que terminen todas
+                raise
         with ThreadPoolExecutor(min(A_LA_VEZ, len(tareas))) as hilos:
-            codigos = list(hilos.map(una, tareas))
+            codigos = list(hilos.map(cuidada, tareas))
     finally:
         grupo.soltar()
         for id_, _ in tareas:           # las que no llegaron a empezar
@@ -200,4 +231,5 @@ def bloque_por_defecto(total, util):
 
 
 def salida_segura(texto):
-    print(texto, flush=True, file=sys.stdout)
+    sys.stdout.buffer.write(texto.encode("utf-8", "replace") + b"\n")
+    sys.stdout.flush()

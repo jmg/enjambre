@@ -122,12 +122,40 @@ def reservas(con, medidas):
     for f in con.execute("SELECT * FROM tareas WHERE estado IN (%s)" % marcas, ACTIVAS):
         salida.setdefault(f["pc"], []).append(pedido(f))
         propias.add(f["uid"])
+    # La medida puede ser de hace unos segundos: las propias que ya terminaron bien no cuentan.
+    terminadas = {f["uid"] for f in con.execute(
+        "SELECT uid FROM tareas WHERE estado IN ('lista', 'fallo') AND termino > ?", (time.time() - 60,))}
     for nombre, m in medidas.items():
         for a in m.get("activos", []):
-            if a["uid"] not in propias:
+            if a["uid"].split("-")[0] not in propias | terminadas:
                 salida.setdefault(nombre, []).append(
                     {"uid": a["uid"], "cpus": a["cpus"], "memoria": a["memoria"], "gpu": a["gpu"],
                      "usada": a["memoria"]})
+    return salida
+
+
+def uid_alla(t, preparar=False):
+    """El de cada intento es distinto: uno nuevo nunca se engancha con lo que dejó el anterior."""
+    return "%s-%d%s" % (t["uid"], t["intentos"], "p" if preparar else "")
+
+
+def hubo_cortes(segundos):
+    """¿Pudo quedar algo corriendo solo en otra PC? Pasado ese tiempo se corta por su cuenta."""
+    with abrir() as con:
+        return bool(con.execute(
+            "SELECT 1 FROM tareas WHERE (termino > ? AND estado IN ('cancelada', 'error')) "
+            "OR (intentos > 1 AND (termino IS NULL OR termino > ?))", (time.time() - segundos,) * 2).fetchone())
+
+
+def huerfanas(pc, medida):
+    """Tareas de esta cola que siguen corriendo en esa PC sin que nadie las espere, porque
+    se cancelaron o se dieron por perdidas durante un corte."""
+    salida = []
+    with abrir() as con:
+        for a in (medida or {}).get("activos", []):
+            f = con.execute("SELECT * FROM tareas WHERE uid=?", (a["uid"].split("-")[0],)).fetchone()
+            if f and not (f["estado"] in ACTIVAS and f["pc"] == pc and a["uid"] in (uid_alla(f), uid_alla(f, True))):
+                salida.append(a["uid"])
     return salida
 
 

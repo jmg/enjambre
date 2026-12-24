@@ -1,76 +1,198 @@
 # enjambre
 
-Reparte tests, compilaciones, renders y otras tareas pesadas entre varias PCs con Ubuntu, por SSH.
-No junta las PCs en una sola: cada tarea corre entera en una PC, la que esté más libre.
+Reparte tests, compilaciones, renders y otras tareas pesadas entre varias PCs con Ubuntu. Usa SSH y anda por Wi-Fi.
+
+*Run your tests, builds and renders across several Linux PCs over plain SSH. No daemon, nothing to install on the
+other machines. The commands and docs are in Spanish.*
+
+![enjambre tests reparte seis partes entre tres PCs](docs/tests.png)
+
+- **En las otras PCs no se instala nada.** Alcanza con SSH, Python 3.8 o más nuevo y `rsync`.
+- **Elige sola la PC más libre**, por CPU, memoria y GPU.
+- **Aguanta cortes de Wi-Fi.** La tarea sigue corriendo y la salida continúa donde iba.
+- **Sin dependencias ni servicios de fondo.** Es Python con su biblioteca estándar.
+
+No junta las PCs en una sola: cada tarea corre entera en una PC. Lo que acelera es el trabajo que se puede partir
+(tests, cuadros de un render, archivos) o que conviene sacar de la PC que estás usando.
 
 ## Instalar
 
-En la PC desde la que se trabaja (en las otras no se instala nada):
+En la PC desde la que trabajás:
 
-    ./instalar.sh
-    enjambre pc agregar ryzen-2
+```bash
+git clone https://github.com/jmg/enjambre.git
+cd enjambre
+./instalar.sh
+```
 
-`pc agregar` prueba la conexión, los programas y la velocidad de la red. Las otras PCs necesitan
-entrada por SSH sin contraseña, Python 3.8 o más nuevo y `rsync`, además de lo que use cada proyecto
-(Node, Docker, Blender). Si el destino SSH no es igual al nombre: `--ssh jm@192.168.0.20`.
+Deja el comando en `~/.local/bin`, sin `sudo`. Después sumá cada PC:
 
-## Usar
+```bash
+ssh-copy-id ana@192.168.0.20
+enjambre pc agregar notebook --ssh ana@192.168.0.20
+```
 
-Desde la carpeta del proyecto:
+`pc agregar` prueba la conexión, los programas que hay y la velocidad de la red. Si el nombre ya está en tu
+`~/.ssh/config`, alcanza con `enjambre pc agregar notebook`. Para otro puerto SSH: `--opciones-ssh='-p 2222'`.
+
+## Ejemplos
+
+Todo se corre desde la carpeta del proyecto. La primera vez copia el proyecto e instala sus dependencias; después
+viajan solo los cambios.
+
+**Repartir los tests.** Reconoce Vitest, Jest, Playwright, `node --test`, pytest y Go. Los demás corren enteros en la
+PC más libre.
+
+```bash
+enjambre tests
+enjambre tests --traer coverage         # lo de cada parte queda en enjambre-resultados/
+enjambre tests -- --reporter=dot        # después de -- van opciones para los tests
+```
+
+**Compilar en otra PC y traer el resultado.**
+
+```bash
+enjambre correr "npm run build" --traer dist
+```
+
+**Tener el servidor de desarrollo en otra PC.** Lo ves en tu `localhost:3000` y recibe los cambios al guardar.
+
+```bash
+enjambre correr "npm run dev" --vivo --puerto 3000
+```
+
+**Convertir muchos archivos**, uno por tarea:
+
+```bash
+enjambre partir "ffmpeg -i {} {}.webm" --archivos 'videos/*.mp4' --traer videos
+```
+
+**Probar con varios valores o por tramos:**
+
+```bash
+enjambre partir "NODE_ENV={} npm test" --valores test,ci
+enjambre partir "python3 procesar.py {desde} {hasta}" --rango 1-1000 --bloque 100
+```
+
+**Repartir un render de Blender.** Los cuadros quedan en `render/`, y avisa si falta alguno.
+
+```bash
+enjambre blender escena.blend --cuadros 1-250 --gpu
+```
+
+**Dejar algo en la cola y seguir con otra cosa:**
+
+```bash
+enjambre encolar "npm run test:largo"
+enjambre cola
+enjambre ver 12 -f
+```
+
+## Si se corta el Wi-Fi
+
+![La conexión se corta en medio de una tarea y la salida sigue sin perder nada](docs/wifi.png)
+
+La tarea no depende de la conexión. Si la señal vuelve antes de 90 segundos, sigue todo donde estaba, también las
+copias a medio hacer y los puertos abiertos. Si no vuelve, la tarea empieza de nuevo en otra PC. Antes de eso, la que
+quedó sola corta lo suyo, así nunca corre en las dos a la vez.
+
+## Panel
+
+`enjambre panel` lo abre en `http://localhost:8377`. Es de solo lectura y solo se entra desde la misma PC.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/panel-oscuro.png">
+  <img alt="Panel con tres PCs, las tareas que corren y las últimas" src="docs/panel.png">
+</picture>
+
+## Comandos
 
 | Comando | Qué hace |
 |---|---|
-| `enjambre tests` | Parte los tests y los reparte: Vitest, Jest, Playwright, `node --test`, pytest y Go. Otros corren enteros |
-| `enjambre correr "npm run build" --traer dist` | Corre en la PC más libre y trae `dist` |
-| `enjambre correr --vivo --puerto 3000 "npm run dev"` | Servidor en otra PC, visible en `localhost:3000`, que recibe los cambios al guardar |
-| `enjambre partir "NODE_ENV={} npm test" --valores test,ci` | Una parte por valor. También `--archivos '*.mp4'`, `--lista`, `--rango 1-100 --bloque 10`, `--partes 4` |
-| `enjambre blender escena.blend --cuadros 1-250 --gpu` | Reparte los cuadros y los trae a `render/` |
+| `enjambre correr "…"` | Corre en la PC más libre y termina con el mismo código que terminó allá |
+| `enjambre tests` | Parte los tests y los reparte |
+| `enjambre partir "… {}"` | Una parte por valor: `--valores`, `--archivos`, `--lista`, `--rango` o `--partes` |
+| `enjambre blender x.blend --cuadros 1-250` | Reparte un render |
 | `enjambre encolar "…"` | Lo deja en la cola y vuelve |
-| `enjambre cola`, `ver N -f`, `cancelar N` | La cola |
-| `enjambre estado`, `enjambre panel` | Cómo está cada PC. El panel es de solo lectura y se abre solo desde esta PC |
-| `enjambre pc pausar ryzen-2` | Deja de mandarle tareas nuevas |
+| `enjambre cola`, `ver N`, `cancelar N` | La cola |
+| `enjambre estado`, `enjambre panel` | Cómo está cada PC |
+| `enjambre pc lista`, `agregar`, `probar`, `pausar`, `activar`, `quitar` | Las PCs |
+| `enjambre limpiar` | Borra las tareas viejas. Con `--copias`, también la copia de este proyecto en las otras PCs |
 
-Opciones de las tareas: `--en PC`, `--cpus 4`, `--memoria 4G`, `--gpu [4G]`, `--limite 10m`, `--prioridad 5`,
-`--una-vez`. El comando termina con el mismo código que terminó allá.
+Opciones de las tareas:
 
-## Cómo se comporta
+| Opción | Qué hace |
+|---|---|
+| `--en PC` | Solo en esa PC |
+| `--cpus 4`, `--memoria 4G`, `--gpu` | Lo que reserva. Sirve para no saturar la PC; no es un tope. La GPU, solo NVIDIA |
+| `--traer RUTA` | Trae ese archivo o carpeta al terminar |
+| `--limite 10m` | La corta si se pasa |
+| `--prioridad 5` | Más alto, antes |
+| `--una-vez` | No repetirla si se pierde la PC |
 
-- **El proyecto se copia a `~/.enjambre/proyectos/` de la otra PC.** Nunca escribe en los proyectos que ya tenga.
-  En la PC propia corre en la carpeta de siempre.
-- **No se copian** `node_modules`, los venv, `.git` ni los `.env` (sí `.env.example` y `.env.test`).
-- **Las dependencias se instalan solas** la primera vez y cuando cambia el lock o el `requirements.txt`.
-- **Funciona por Wi-Fi.** La tarea no depende de la conexión: si la señal se corta, sigue corriendo allá, y al volver
-  la salida continúa donde iba. Las copias también siguen desde donde quedaron, y después de la primera viajan solo
-  los cambios. Las dependencias las baja cada PC de internet, no pasan por la red de casa.
-- **Si una PC no vuelve en 90 s, la tarea empieza de nuevo en otra** (hasta 2 veces). Antes de eso, la que quedó sin
-  conexión corta lo suyo, así no corre en las dos. Lo que no se puede repetir va con `--una-vez`.
-- **`--cpus` y `--memoria` son lo que se reserva** para no saturar la PC, no un tope que se imponga.
-- **`tests` corre una parte por PC a la vez**, porque los tests suelen usar puertos y bases fijas.
-- **No usarlo para deploys** ni para nada que toque producción: una tarea puede repetirse.
+Con el comando entre comillas, las opciones van antes o después. Sin comillas van antes, porque lo que sigue es parte
+del comando: `enjambre correr --en notebook make test`.
+
+## Qué se copia
+
+El proyecto va a `~/.enjambre/proyectos/` de la otra PC, en una carpeta que solo lee ese usuario. Nunca escribe en los
+proyectos que esa PC ya tenga. En la PC propia, corre en la carpeta de siempre.
+
+**No se copian** `node_modules`, los entornos virtuales de Python, `.git` ni los `.env` (sí `.env.example` y
+`.env.test`). Otros archivos con claves, como un `.pem`, sí se copian si están en el proyecto: sumalos a `excluir`.
 
 ## Ajustar
 
-Por proyecto, `.enjambre.ini`:
+Por proyecto, en `.enjambre.ini`:
 
-    [proyecto]
-    preparar = npm ci && npm run db:test
-    incluir = .env
-    excluir = videos, /tmp
-    cpus = 6
-    memoria = 4G
-    traer = coverage
-    limite = 20m
+```ini
+[proyecto]
+preparar = npm ci && npm run db:test
+incluir = .env
+excluir = videos, *.pem
+cpus = 6
+memoria = 4G
+traer = coverage
+limite = 20m
+```
 
-`preparar = no` no instala nada. `incluir` copia lo que se saltea. Los comentarios van en su propia línea, con `#`.
+`preparar` reemplaza a la instalación automática (`preparar = no` no instala nada). `incluir` copia lo que se saltea.
+Los comentarios van en su propia línea, con `#`.
 
-Por PC, `~/.config/enjambre/config.ini`: `dejar_cpus`, `dejar_memoria` (lo que queda libre para quien la usa),
-`max_cpus`, `preferencia` (más alto, más tareas), `tolerancia` (segundos que se espera a que vuelva la conexión, 90)
-y `antes` (algo que correr antes, como cargar nvm).
+Por PC, en `~/.config/enjambre/config.ini`:
 
-La cola y los registros están en `~/.local/share/enjambre`. `enjambre limpiar --dias 30` borra lo viejo, y con
-`--copias` también la copia de este proyecto en las otras PCs.
+| Opción | Qué hace |
+|---|---|
+| `dejar_cpus`, `dejar_memoria` | Lo que queda libre para quien usa esa PC |
+| `max_cpus` | Lo más que puede usar |
+| `preferencia` | Más alto, más tareas |
+| `tolerancia` | Segundos que espera a que vuelva la conexión (90) |
+| `antes` | Algo que correr antes de cada tarea, como cargar un entorno |
+
+## Límites
+
+- **No lo uses para deploys** ni para nada que no se pueda repetir: si se pierde una PC, la tarea empieza de nuevo.
+- Los tests corren una parte por PC a la vez, porque suelen usar puertos y bases fijas.
+- Las tareas no reciben teclado ni las variables de tu terminal: ponelas en el comando, `"FOO=1 npm test"`.
+- Los contenedores de Docker que deje prendidos una tarea no se apagan solos.
+- Para algo de pocos segundos, copiar puede tardar más que correrlo.
+
+## Problemas comunes
+
+| Qué pasa | Qué hacer |
+|---|---|
+| `Permission denied` o `Host key verification failed` | Tiene que entrar sin preguntar nada: `ssh-copy-id PC` y `ssh PC true` |
+| No encuentra un programa que en esa PC está | Lo carga tu `.bashrc`, que por SSH no se lee entero. Cargalo con `antes`. Con nvm no hace falta |
+| Algo falla allá y acá no | Suele ser un `.env` que no se copió. `incluir = .env` |
+| «Imprime algo al entrar por SSH» | Sacá el `echo` del `~/.bashrc` de esa PC |
+| Quedaron archivos de root en la copia | Los dejó un contenedor. El mensaje dice qué borrar |
 
 ## Probar
 
-    python3 -m unittest tests/test_reparto.py    # rápidas
-    python3 tests/simular.py                     # 4 PCs y un Wi-Fi con cortes, simulados con Docker: 1 minuto
+```bash
+python3 -m unittest tests/test_reparto.py    # rápidas
+python3 tests/simular.py                     # 5 PCs y un Wi-Fi con cortes, simulados con Docker: 2 minutos
+```
+
+La simulación usa SSH de verdad y prueba cortes de señal, PCs que se apagan, discos llenos y cancelaciones. Las
+capturas de esta página son de esas PCs simuladas.

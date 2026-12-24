@@ -1,10 +1,12 @@
 """El comando `enjambre`."""
 import argparse
+import errno
 import os
 import re
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -57,11 +59,13 @@ def recursos(a, proy):
     traer = [x.strip() for t in (a.traer or [p.get("traer", "")]) for x in t.split(",") if x.strip()]
     for t in traer:
         copia.ruta_valida(re.sub(r"\{\w*\}", "x", t))
+    if a.traer and proy.subcarpeta != ".":      # lo que se escribe a mano es desde donde uno está
+        traer = [os.path.join(proy.subcarpeta, t) for t in traer]
     limite = a.limite or p.get("limite")
     if a.en:
         config.buscar_pc(a.en)
     try:
-        cpus = int(a.cpus or p.get("cpus", 4))
+        cpus = int(p.get("cpus", 4) if a.cpus is None else a.cpus)
     except ValueError:
         raise Error("«cpus» tiene que ser un número.")
     if cpus < 1:
@@ -76,7 +80,7 @@ def recursos(a, proy):
 def comando_de(partes):
     if partes and partes[0] == "--":
         partes = partes[1:]
-    if not partes:
+    if not "".join(partes).strip():
         raise Error("Falta el comando.")
     return partes[0] if len(partes) == 1 else shlex.join(partes)
 
@@ -101,14 +105,52 @@ def avisar_claves(proy):
 
 def salida_directa(canal, datos):
     f = sys.stdout if canal == "o" else sys.stderr
-    try:
-        f.buffer.write(datos)
-        f.flush()
-    except BrokenPipeError:
-        pass
+    f.buffer.write(datos)
+    f.flush()
+
+
+def hasta_que_cierren(evento):
+    """salida_directa, pero si nadie lee más (| head) corta la tarea, como cualquier comando."""
+    def mostrar(canal, datos):
+        if evento.is_set():
+            return
+        try:
+            salida_directa(canal, datos)
+        except BrokenPipeError:
+            evento.set()
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    return mostrar
+
+
+def opciones_atras(a):
+    """enjambre correr "npm run build" --traer dist: con el comando entre comillas, lo que
+    sigue son opciones. Sin comillas (enjambre correr make --traer x) es todo del comando."""
+    if len(a.comando) > 1 and a.comando[0] != "--" and re.search(r"\s", a.comando[0]):
+        antes = a.comando[0]
+        resto = armar().parse_args([a.que, *a.comando[1:]])
+        if resto.comando:
+            raise Error("Sobra «%s» después del comando. Si es parte, va adentro de las comillas." % resto.comando[0])
+        for nombre, valor in vars(resto).items():
+            if nombre in ("traer", "puerto"):
+                setattr(a, nombre, (getattr(a, nombre) or []) + (valor or []))
+            elif valor is not None and valor is not False and (nombre != "prioridad" or valor):
+                setattr(a, nombre, valor)
+        a.comando = [antes]
+
+
+def puertos_libres(puertos):
+    for aca, _ in puertos:
+        with socket.socket() as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.bind(("127.0.0.1", aca))
+            except OSError as e:
+                raise Error("No puedo usar el puerto %d de esta PC (%s). Con otro: --puerto %d:%d" % (
+                    aca, "ya está en uso" if e.errno == errno.EADDRINUSE else e.strerror, aca + 1000, _))
 
 
 def c_correr(a):
+    opciones_atras(a)
     proy = config.proyecto(raiz=a.raiz)
     rec, op = recursos(a, proy)
     op["sin_copiar"] = a.sin_copiar
@@ -117,6 +159,7 @@ def c_correr(a):
     if a.sin_copiar and (op["traer"] or a.vivo):
         raise Error("Con --sin-copiar no hay proyecto allá: sacá --traer y --vivo.")
     comando = comando_de(a.comando)
+    puertos_libres(op["puertos"])
     if a.que == "encolar":
         id_ = base.crear(comando, proy, opciones=op, con_dueno=False, **rec)
         with open(base.registro(id_), "ab") as f:
@@ -126,7 +169,8 @@ def c_correr(a):
         return 0
     if not a.sin_copiar:
         avisar_claves(proy)
-    e = Ejecutor(base.crear(comando, proy, opciones=op, **rec), proy, mostrar=salida_directa, avisar=avisar)
+    e = Ejecutor(base.crear(comando, proy, opciones=op, **rec), proy, avisar=avisar)
+    e.mostrar = hasta_que_cierren(e.cancelar)
     al_cortar(e.cancelar)
     codigo = e.correr()
     t = base.tarea(e.id)
@@ -160,7 +204,7 @@ def c_tests(a):
     op["una_por_pc"] = True       # los tests suelen usar puertos y bases fijas
     extra = a.extra[1:] if a.extra[:1] == ["--"] else a.extra
     carpeta = proy.raiz / proy.subcarpeta
-    nombre, comandos = partir.partes_de_tests(carpeta, a.partes, extra, partir.pcs_utiles(_pedido(rec, op)))
+    nombre, comandos = partir.partes_de_tests(carpeta, a.partes, extra, partir.pcs_utiles(_pedido(rec, op), avisar))
     n = len(comandos)
     print("Tests con %s: %s" % (nombre, "%d partes" % n if n > 1 else "una sola parte"), flush=True)
     return _grupo(a, proy, [("%d/%d" % (i, n), c) for i, c in enumerate(comandos, 1)], rec, op,
@@ -175,6 +219,9 @@ def c_partir(a):
     if len(fuentes) != 1:
         raise Error("Elegí una: --valores, --lista, --archivos, --rango o --partes.")
     if a.rango:
+        d, h = partir.rango(a.rango, 10 ** 12)[0]
+        if (a.bloque or 1) < 1 or (h - d + 1) / (a.bloque or 1) > partir.MUCHAS:
+            raise Error("Son más de %d partes: juntá varias en cada una con --bloque." % partir.MUCHAS)
         bloques = partir.rango(a.rango, a.bloque or 1)
         partes = [("%d-%d" % b, partir.rellenar(a.plantilla, desde=b[0], hasta=b[1])) for b in bloques]
         marcas = ("{desde}", "{hasta}")
@@ -186,13 +233,17 @@ def c_partir(a):
         if a.valores:
             valores = [v.strip() for v in a.valores.split(",") if v.strip()]
         elif a.lista:
-            texto = sys.stdin.read() if a.lista == "-" else Path(a.lista).read_text("utf-8")
-            valores = [v for v in texto.splitlines() if v.strip()]
+            crudo = sys.stdin.buffer.read() if a.lista == "-" else Path(a.lista).read_bytes()
+            valores = [v for v in os.fsdecode(crudo).splitlines() if v.strip()]
         else:
             aca = proy.raiz / proy.subcarpeta
-            valores = sorted(str(p.relative_to(aca)) for p in aca.glob(a.archivos))
-        partes = [(v if len(v) < 31 else "…" + v[-29:], partir.rellenar(a.plantilla, valor=shlex.quote(v)))
-                  for v in valores]
+            try:
+                valores = sorted(str(p.relative_to(aca)) for p in aca.glob(a.archivos))
+            except (NotImplementedError, ValueError):
+                raise Error("--archivos busca dentro del proyecto. Ejemplo: 'videos/*.mp4'.")
+        nombres = [partir.legible(v) for v in valores]
+        partes = [(x if len(x) < 31 else "…" + x[-29:], partir.rellenar(a.plantilla, valor=partir.citar(v)))
+                  for x, v in zip(nombres, valores)]
         marcas = ("{}",)
     if not partes:
         raise Error("No hay nada para repartir.")
@@ -206,13 +257,15 @@ def c_blender(a):
     if not blend.is_file():
         raise Error("No encuentro %s." % a.archivo)
     proy = config.proyecto(blend.parent, a.raiz)
-    a.traer = a.traer or [str(Path(proy.subcarpeta, a.salida).parent)]
+    a.traer = a.traer or [str(Path(a.salida).parent)]
     rec, op = recursos(a, proy)
     if str(Path(a.salida).parent) == ".":
         raise Error("La salida tiene que ir en una carpeta. Ejemplo: --salida render/cuadro_####")
     total = sum(h - d + 1 for d, h in partir.rango(a.cuadros, 10 ** 9))
+    if a.bloque is not None and a.bloque < 1:
+        raise Error("--bloque tiene que ser 1 o más.")
     bloques = partir.rango(a.cuadros, a.bloque or partir.bloque_por_defecto(
-        total, partir.pcs_utiles(_pedido(rec, op))))
+        total, partir.pcs_utiles(_pedido(rec, op), avisar)))
     m = re.fullmatch(r"([\w./-]*?)(#*)", a.salida)
     if not m:
         raise Error("La salida solo puede tener letras, números, punto, guion, barra y # al final.")
@@ -346,7 +399,18 @@ def probar(pc):
         print("✗ No contesta: %s" % e)
         if not pc.local:
             print("  Tiene que entrar sin contraseña: ssh-copy-id %s, y después ssh %s true" % (pc.ssh, pc.ssh))
+            print("  Cuando entre: enjambre pc probar %s" % pc.nombre)
         return 1
+    for otra in config.pcs(todas=True):
+        if otra.nombre != pc.nombre:
+            try:
+                s = red.medir(otra) if otra.local else (red.medidas([otra])[0].get(otra.nombre) or {})
+            except red.Perdida:
+                continue
+            if s and (s["host"], s.get("arranque")) == (m["host"], m["arranque"]):
+                print("✗ Es la misma PC que «%s», y así le mandaría el doble de trabajo. Sacá una: enjambre pc quitar %s"
+                      % (otra.nombre, pc.nombre))
+                return 1
     print("✓ Contesta: %s, %d hilos, %.0f GB de memoria, Python %s" % (m["host"], m["cpus"], m["memoria"] / 1024, m["python"]))
     print("%s GPU: %s" % ("✓" if m["gpus"] else "-", ", ".join(g["nombre"] for g in m["gpus"]) or "ninguna NVIDIA"))
     salida = []
@@ -491,6 +555,12 @@ def main(argv=None):
     try:
         return a.f(a)
     except Error as e:
+        print("enjambre: %s" % e, file=sys.stderr)
+        return 2
+    except BrokenPipeError:         # enjambre cola | head
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 141
+    except (OSError, OverflowError, UnicodeError) as e:
         print("enjambre: %s" % e, file=sys.stderr)
         return 2
     except KeyboardInterrupt:

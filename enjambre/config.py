@@ -3,6 +3,7 @@ import configparser
 import hashlib
 import os
 import re
+import shlex
 import socket
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -11,6 +12,7 @@ DIR_CONFIG = Path(os.environ.get("ENJAMBRE_CONFIG", "~/.config/enjambre")).expan
 DIR_DATOS = Path(os.environ.get("ENJAMBRE_DATOS", "~/.local/share/enjambre")).expanduser()
 ARCHIVO = DIR_CONFIG / "config.ini"
 ARCHIVO_PROYECTO = ".enjambre.ini"
+OPCIONES = ("preparar", "incluir", "excluir", "cpus", "memoria", "gpu", "traer", "limite")
 MARCAS = ("package.json", "requirements.txt", "pyproject.toml", "composer.json", "go.mod",
           "Cargo.toml", "Makefile", "project.godot", "docker-compose.yml", "setup.py")
 
@@ -59,15 +61,26 @@ def _nombre_valido(nombre):
 
 
 def _ssh_valido(destino):
-    if destino and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.@:-]*", destino):
-        raise Error("El destino SSH «%s» no sirve. Ejemplos: ryzen-2, jm@192.168.0.20." % destino)
+    if re.fullmatch(r"[\w.@-]+:\d+", destino):
+        raise Error("El puerto SSH va aparte: --ssh %s --opciones-ssh='-p %s'." % tuple(destino.split(":")))
+    if destino and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.@-]*", destino):
+        raise Error("El destino SSH «%s» no sirve. Ejemplos: otra-pc, ana@192.168.0.20." % destino)
     return destino
+
+
+def leer_ini(ruta):
+    c = configparser.ConfigParser(interpolation=None)
+    try:
+        c.read(ruta, encoding="utf-8")
+    except (configparser.Error, UnicodeDecodeError) as e:
+        raise Error("No entiendo %s: %s" % (ruta, " ".join(str(e).split())))
+    return c
 
 
 def _leer():
     c = configparser.ConfigParser(interpolation=None)
     if ARCHIVO.exists():
-        c.read(ARCHIVO, encoding="utf-8")
+        c = leer_ini(ARCHIVO)
     elif not c.sections():
         nombre = re.sub(r"[^A-Za-z0-9._-]", "-", socket.gethostname()) or "esta-pc"
         c["pc " + nombre] = {"dejar_cpus": "2", "dejar_memoria": "2G", "preferencia": "-2"}
@@ -90,7 +103,7 @@ def pcs(todas=False):
             s = _leer()[seccion]
             try:
                 pc = PC(_nombre_valido(seccion[3:].strip()), _ssh_valido(s.get("ssh", "").strip()),
-                        s.get("opciones_ssh", "").split(), s.getint("max_cpus", 0),
+                        shlex.split(s.get("opciones_ssh", "")), s.getint("max_cpus", 0),
                         s.getint("dejar_cpus", 0), megas(s.get("dejar_memoria", "1G")),
                         s.getfloat("preferencia", 0), s.get("antes", ""), s.getboolean("activa", True),
                         max(10, s.getint("tolerancia", 90)))
@@ -121,8 +134,7 @@ def agregar_pc(nombre, ssh, opciones=""):
 
 def quitar_pc(nombre):
     c = _leer()
-    if not c.remove_section("pc " + buscar_pc(nombre).nombre):
-        raise Error("No está «%s»." % nombre)
+    c.remove_section("pc " + buscar_pc(nombre).nombre)
     guardar(c)
 
 
@@ -134,8 +146,13 @@ class Proyecto:
 
     @property
     def clave(self):
-        """Carpeta en las otras PCs. Lleva el host para que dos PCs no se pisen."""
-        h = hashlib.sha256((socket.gethostname() + ":" + str(self.raiz)).encode()).hexdigest()[:10]
+        """Carpeta en las otras PCs. Lleva la máquina para que dos PCs no se pisen, aunque se
+        llamen igual y tengan el proyecto en la misma ruta."""
+        try:
+            maquina = Path("/etc/machine-id").read_text().strip()
+        except OSError:
+            maquina = ""
+        h = hashlib.sha256(os.fsencode("%s:%s:%s" % (socket.gethostname(), maquina, self.raiz))).hexdigest()[:10]
         return re.sub(r"[^A-Za-z0-9._-]", "-", self.raiz.name).strip(".-")[:40] + "-" + h
 
     def lista(self, nombre):
@@ -146,6 +163,8 @@ def proyecto(desde=None, raiz=None):
     aca = Path(desde or os.getcwd()).resolve()
     if raiz:
         base = Path(raiz).resolve()
+        if not base.is_dir():
+            raise Error("No existe la carpeta %s." % base)
         if base != aca and base not in aca.parents:
             raise Error("Estás en %s, que no está dentro de %s." % (aca, base))
     else:
@@ -157,13 +176,17 @@ def proyecto(desde=None, raiz=None):
     if base == casa or base in casa.parents:
         raise Error("La carpeta a copiar sería %s entera. Entrá a la carpeta del proyecto." % base)
     if not raiz and not (base / ARCHIVO_PROYECTO).exists() and not (base / ".git").exists():
-        hijos = [d for d in base.iterdir() if d.is_dir() and not d.is_symlink()]
+        hijos = [d for d in base.iterdir() if d.is_dir() and not d.is_symlink() and os.access(d, os.X_OK)]
         if sum((d / ".git").exists() for d in hijos) > 3 or (
                 len(hijos) > 40 and not any((base / m).exists() for m in MARCAS)):
             raise Error("%s parece una carpeta con muchos proyectos. Entrá a uno, o poné --raiz." % base)
     opciones = {}
     if (base / ARCHIVO_PROYECTO).exists():
-        c = configparser.ConfigParser(interpolation=None)
-        c.read(base / ARCHIVO_PROYECTO, encoding="utf-8")
-        opciones = dict(c["proyecto"]) if c.has_section("proyecto") else {}
+        c = leer_ini(base / ARCHIVO_PROYECTO)
+        if not c.has_section("proyecto"):
+            raise Error("A %s le falta la línea [proyecto]." % (base / ARCHIVO_PROYECTO))
+        opciones = dict(c["proyecto"])
+        raras = sorted(set(opciones) - set(OPCIONES))
+        if raras:
+            raise Error("No conozco «%s» en %s. Hay: %s." % (raras[0], base / ARCHIVO_PROYECTO, ", ".join(OPCIONES)))
     return Proyecto(base, os.path.relpath(aca, base), opciones)

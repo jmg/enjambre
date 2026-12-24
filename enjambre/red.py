@@ -1,5 +1,6 @@
 """Hablar con las PCs: medirlas y correr cosas en ellas."""
 import json
+import random
 import shlex
 import struct
 import subprocess
@@ -21,30 +22,56 @@ FRESCA = 4       # s que vale una medida
 
 # Con esto no sirve insistir: no es la señal.
 SIN_VUELTA = ("Permission denied", "Host key verification failed", "Too many authentication failures")
+APAGADA = ("Connection refused", "No route to host", "Could not resolve", "timed out")
 
 
 class Perdida(Exception):
     """Se perdió la PC: la tarea puede ir a otra."""
 
 
-def ssh(pc):
-    return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "-o", "ServerAliveInterval=5",
-            "-o", "ServerAliveCountMax=3", "-o", "ConnectionAttempts=1", *pc.opciones]
+class Rechazo(Perdida):
+    """ssh no pudo entrar."""
 
 
-def _agente(pc, modo):
+class SinLugar(Perdida):
+    """La PC contesta, pero no le queda disco."""
+
+
+def ssh(pc, tunel=False, espera=6):
+    """Sin nada de ~/.ssh/config que rompa esto: terminal, comandos o puertos propios, ni la
+    conexión compartida (ControlMaster), que tras un corte deja colgadas a las nuevas."""
+    return ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=%d" % espera, "-o", "ServerAliveInterval=5",
+            "-o", "ServerAliveCountMax=3", "-o", "ConnectionAttempts=1", "-o", "ControlMaster=no",
+            "-o", "ControlPath=none", "-o", "RemoteCommand=none",
+            *([] if tunel else ["-o", "ClearAllForwardings=yes"]), *pc.opciones]
+
+
+def _agente(pc, modo, espera=6):
     if pc.local:
         return [sys.executable, "-c", ARRANQUE, modo]
-    return ssh(pc) + [pc.ssh, "exec python3 -c %s %s" % (shlex.quote(ARRANQUE), modo)]
+    return ssh(pc, espera=espera) + [pc.ssh, "exec python3 -c %s %s" % (shlex.quote(ARRANQUE), modo)]
 
 
 def _sobre():
     return b"%d\n" % len(CODIGO) + CODIGO
 
 
-def medir(pc):
+def medir(pc, espera=6):
+    """Con muchas conexiones a la vez, sshd rechaza algunas al azar (MaxStartups): eso no es
+    que la PC esté apagada, así que se prueba de nuevo."""
+    for vez in range(4):
+        inicio = time.monotonic()
+        try:
+            return _medir(pc, espera)
+        except Rechazo as e:
+            if vez == 3 or time.monotonic() - inicio > 3 or any(x in str(e) for x in SIN_VUELTA + APAGADA):
+                raise
+        time.sleep(random.uniform(0.2, 0.6) * (vez + 1))
+
+
+def _medir(pc, espera):
     try:
-        r = subprocess.run(_agente(pc, "medir"), input=_sobre(), stdout=subprocess.PIPE,
+        r = subprocess.run(_agente(pc, "medir", espera), input=_sobre(), stdout=subprocess.PIPE,
                            stderr=subprocess.PIPE, timeout=15)
     except subprocess.TimeoutExpired:
         raise Perdida("no contestó en 15 s")
@@ -52,7 +79,19 @@ def medir(pc):
         if linea.startswith("{"):
             return json.loads(linea)
     lineas = [x for x in r.stderr.decode("utf-8", "replace").strip().splitlines() if x.strip()]
-    raise Perdida(lineas[-1][:200] if lineas else "no contestó (código %s)" % r.returncode)
+    raise (Rechazo if r.returncode == 255 else Perdida)(
+        lineas[-1][:200] if lineas else "no contestó (código %s)" % r.returncode)
+
+
+def cortar_alla(pc, uids):
+    """Corta tareas que quedaron solas allá. Levanta Perdida si no se pudo."""
+    try:
+        r = subprocess.run(_agente(pc, "cortar"), input=_sobre() + json.dumps(uids).encode() + b"\n",
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=25)
+    except subprocess.TimeoutExpired:
+        raise Perdida("no contestó en 25 s")
+    if r.stdout.split()[-1:] != [b"0"]:
+        raise Perdida("sigue ocupada con una tarea anterior")
 
 
 def medidas(pcs, fresca=FRESCA):
@@ -64,8 +103,10 @@ def medidas(pcs, fresca=FRESCA):
               or (ahora - filas[p.nombre]["hora"] > fresca and ahora > filas[p.nombre]["caida_hasta"])]
 
     def una(pc):
+        # Una que ya estaba apagada no tiene que demorar cada comando.
+        seguia = len(pcs) > 1 and pc.nombre in filas and filas[pc.nombre]["error"]
         try:
-            return pc.nombre, medir(pc), None
+            return pc.nombre, medir(pc, 2 if seguia else 6), None
         except (Perdida, OSError, ValueError) as e:
             return pc.nombre, None, str(e)
     if viejas:
@@ -74,8 +115,9 @@ def medidas(pcs, fresca=FRESCA):
         with base.abrir(True) as con:
             for nombre, datos, error in nuevas:
                 ahora = time.time()
+                seguia = filas.get(nombre, {}).get("error")
                 filas[nombre] = {"pc": nombre, "hora": ahora, "datos": json.dumps(datos) if datos else None,
-                                 "error": error, "caida_hasta": ahora + 8 if error else 0}
+                                 "error": error, "caida_hasta": ahora + (20 if seguia else 8) if error else 0}
                 con.execute("REPLACE INTO medidas (pc,hora,datos,error,caida_hasta) VALUES "
                             "(:pc,:hora,:datos,:error,:caida_hasta)", filas[nombre])
     buenas, errores = {}, {}
@@ -126,7 +168,8 @@ def correr(pc, tarea, salida, medida=None, cortar=None, avisar=None):
     Si se corta la conexión, vuelve a entrar y sigue desde el mismo byte. Devuelve el
     fin: {codigo, motivo, pico, segundos}. Levanta Perdida si la PC no vuelve a tiempo.
     """
-    e = {"desde": 0, "vista": time.monotonic(), "entro": False, "fin": None, "roto": None}
+    e = {"desde": 0, "vista": time.monotonic(), "entro": False, "fin": None, "roto": None,
+         "atrasada": False}
     tarea = {**tarea, "local": pc.local, "corte": pc.corte}
     avisar = avisar or (lambda texto: None)
     avisado = [False]
@@ -146,6 +189,12 @@ def correr(pc, tarea, salida, medida=None, cortar=None, avisar=None):
             raise Perdida("la PC se reinició o perdió la tarea")
         if pc.local or (not e["entro"] and codigo not in (255, None)) or any(x in error for x in SIN_VUELTA):
             raise Perdida(error)
+        if e["atrasada"]:
+            try:
+                cortar_alla(pc, [tarea["uid"]])
+                return {"codigo": 130, "motivo": "cancelada", "pico": 0, "segundos": 0}
+            except Perdida:
+                pass
         if cortar and cortar():
             avisar("sin conexión con %s: la tarea se corta sola allá en %d s" % (pc.nombre, pc.corte))
             return {"codigo": 130, "motivo": "cancelada", "pico": 0, "segundos": 0}
@@ -215,7 +264,7 @@ def _sesion(pc, tarea, e, salida, medida, cortar, volvio):
     tirada = False
     try:
         mandar(_sobre() + json.dumps({**tarea, "desde": e["desde"], "nueva": not e["entro"]}).encode() + b"\n")
-        proximo, pedido = 0, False
+        proximo, pedido = 0, 0
         while hilos[0].is_alive():
             ahora = time.monotonic()
             if mostrando[0]:
@@ -224,12 +273,18 @@ def _sesion(pc, tarea, e, salida, medida, cortar, volvio):
                 tirada = True
                 break
             if cortar and not pedido and cortar():
-                pedido, proximo = True, 0
+                pedido, proximo = ahora, 0
+            if pedido and ahora - pedido > 4 and ahora - vista[0] < 1 and not pc.local:
+                e["atrasada"] = tirada = True   # queda mucha salida por bajar, y ya no le importa a nadie
+                break
             if ahora >= proximo:
                 proximo = ahora + 3
                 mandar(b"cortar\n" if pedido else b"\n")
             hilos[0].join(0.1)
-        if e["fin"]:
+        if e["roto"]:                   # no se pudo mostrar o guardar la salida: que no siga allá
+            mandar(b"cortar\n")
+            time.sleep(0.3)
+        elif e["fin"]:
             mandar(b"listo\n")
         elif not tirada:
             hilos[1].join(1)
