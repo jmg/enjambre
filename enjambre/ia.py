@@ -2,6 +2,7 @@
 
 Cada PC corre el modelo entero con llama-server, el de llama.cpp: es una tarea común de enjambre que escucha en un
 socket de archivo, sin abrir puertos. En esta PC, repartidor.py manda cada pedido a una."""
+import errno
 import hashlib
 import json
 import os
@@ -377,7 +378,8 @@ def servir(texto, nombres, puerto, cpus, memoria, extra):
     try:
         rep = Repartidor(puerto, max(p.tolerancia for p in van), al_estar)
     except OSError as e:
-        raise Error("No puedo usar el puerto %d de esta PC (%s). Con otro: --puerto %d" % (puerto, e.strerror, puerto + 1000))
+        raise Error("No puedo usar el puerto %d de esta PC (%s). Con otro: --puerto %d" % (
+            puerto, "ya está en uso" if e.errno == errno.EADDRINUSE else e.strerror, puerto + 1))
     programa()
     threading.Thread(target=rep.serve_forever, daemon=True).start()
     cancelar = threading.Event()
