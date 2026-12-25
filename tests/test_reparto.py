@@ -302,7 +302,7 @@ chmod +x "$4/bin/pip" """)
         self.programa("npm", 'echo "npm ${PWD##*/}" >> "$D/hechos"; [ ! -e no-instala ]')
         (self.d / "version").write_text("Python 3.12.3\n")
         (self.d / "con-venv").touch()
-        self.pc, self.aca = PC("pc", "pc"), self.d / "mi proyecto"
+        self.pc, self.aca = PC("pc", "pc", tolerancia=10), self.d / "mi proyecto"
         self.alla = self.d / "casa" / copia.carpeta(self.proy(), 0)
         for parche in (mock.patch.object(copia, "ssh", lambda pc: [str(self.d / "bin/ssh")]), mock.patch.dict(
                 os.environ, D=str(self.d), PATH="%s:%s" % (self.d / "bin", os.environ["PATH"]))):
@@ -399,6 +399,9 @@ chmod +x "$4/bin/pip" """)
         self.assertEqual(self.preparar("server"), (0, []))
         (self.aca / "client/no-instala").unlink()
         self.assertEqual(self.preparar(), (0, ["npm client"]))
+        self.poner("server/requirements/base.txt")                   # "preparar" es uno solo: igual desde cualquier lado
+        self.assertEqual(self.preparar(preparar="npm x"), (0, ["npm mi-proyecto"]))
+        self.assertEqual(self.preparar("server", preparar="npm x"), (0, []))
 
     def test_que_instala(self):
         self.poner("pyproject.toml", '[project]\nname = "x"\n[project.optional-dependencies]\ntest = [\n  "a",\n]\ndocs = ["b"]\n'
@@ -411,13 +414,16 @@ chmod +x "$4/bin/pip" """)
         (carpeta, comando, _), = copia.preparacion(self.proy())
         self.assertEqual(carpeta, ".")
         self.assertIn("-r requirements/requirements.txt -r requirements/tests.txt", comando)
-        for archivo, texto, espero in (("web/yarn.lock", "# yarn lockfile v1\n", "yarn install --frozen-lockfile"),
-                                       ("web/yarn.lock", "x:\n\n__metadata:\n  version: 8\n", "yarn install --immutable"),
-                                       ("web/pnpm-lock.yaml", "", "pnpm install --frozen-lockfile")):
-            self.poner(archivo, texto)
-            comando = copia.preparacion(self.proy())[1][1]
-            self.assertIn("corepack@latest " + espero, comando)
-            self.assertTrue(comando.endswith("--install-directory node_modules/.bin " + espero.split()[0]), comando)
+        self.poner("web/package.json", "{}")
+        for pide, lock, texto, espero in (
+                ("", "yarn.lock", "# yarn lockfile v1\n", "-p yarn -c 'yarn install --frozen-lockfile"),
+                ("yarn@1.22.19", "yarn.lock", "# yarn lockfile v1\n", "-p yarn@1.22.19 -c 'yarn install --frozen-lockfile"),
+                ("yarn@4.17.1+sha512.ab", "yarn.lock", "\n__metadata:\n  version: 8\n",
+                 "-p @yarnpkg/cli-dist@4.17.1 -c 'yarn install --immutable"),
+                ("pnpm@9.1.0", "pnpm-lock.yaml", "", "-p pnpm@9.1.0 -c 'pnpm install --frozen-lockfile")):
+            self.poner("web/" + lock, texto)
+            self.poner("web/package.json", json.dumps({"packageManager": pide}))
+            self.assertIn("npx --yes " + espero, copia.preparacion(self.proy())[1][1])
 
     def test_traer_cada_uno_a_su_lugar(self):
         self.poner("paquetes/c/x")

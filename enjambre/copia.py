@@ -298,15 +298,20 @@ def preparacion(proy):
     if propio.lower() in ("no", "nada"):
         return []
     pasos, todos, varios = [], [], _varios(proy.raiz)
-    if propio or proy.subcarpeta == ".":
+    rama = proy.subcarpeta != "." and not propio
+    if rama:                        # que una vecina que no se puede instalar no moleste
+        partes = Path(proy.subcarpeta).parts
+        carpetas = [proy.raiz.joinpath(*partes[:i + 1]) for i in range(len(partes))]
+    else:
         carpetas = sorted(d for d in proy.raiz.iterdir()
                           if d.is_dir() and not d.is_symlink() and d.name not in NUNCA + ["requirements"]
                           and not d.name.startswith(".") and os.access(d, os.R_OK | os.X_OK))[:40]
-    else:                           # que una vecina que no se puede instalar no moleste
-        partes = Path(proy.subcarpeta).parts
-        carpetas = [proy.raiz.joinpath(*partes[:i + 1]) for i in range(len(partes))]
     for d in [proy.raiz] + carpetas:
         aca, archivos = [], []
+
+        def leer(nombre):
+            ruta = d / nombre
+            return ruta.read_text("utf-8", "replace") if ruta.is_file() and os.access(ruta, os.R_OK) else ""
 
         def hay(nombre):
             if os.path.isfile(d / nombre) and os.access(d / nombre, os.R_OK):
@@ -314,32 +319,35 @@ def preparacion(proy):
                 return True
             return False
 
-        def dice(nombre, patron):
-            return re.search(patron, (d / nombre).read_text("utf-8", "replace"), re.M)
+        def pide(cual):
+            m = re.search(r'"packageManager"\s*:\s*"%s@(\d[\w.-]*)' % cual, leer("package.json"))
+            return m.group(1) if m else ""
         if varios and d != proy.raiz:
             pass
         elif hay("package-lock.json") or hay("npm-shrinkwrap.json"):
             aca.append("npm ci --no-audit --no-fund")
         elif hay("pnpm-lock.yaml"):
-            aca += _corepack("pnpm", "--frozen-lockfile")
+            aca.append(_con_npx("pnpm", pide("pnpm"), "--frozen-lockfile"))
         elif hay("yarn.lock"):      # el formato de yarn 2 en adelante es otro
-            aca += _corepack("yarn", "--immutable" if dice("yarn.lock", "^__metadata:") else "--frozen-lockfile")
-        elif hay("package.json") and dice("package.json", r'"(devD|d)ependencies"\s*:\s*\{\s*"'):
+            aca.append(_con_npx("yarn", pide("yarn"),
+                                "--immutable" if "\n__metadata:" in leer("yarn.lock") else "--frozen-lockfile"))
+        elif re.search(r'"(devD|d)ependencies"\s*:\s*\{\s*"', leer("package.json")) and hay("package.json"):
             aca.append("npm install --no-audit --no-fund --no-package-lock")
         if aca and any(d.glob("playwright.config.*")):
             aca.append("npx playwright install")
+        texto = leer("pyproject.toml")
         venv = "venv" if (d / "venv").is_dir() and not (d / ".venv").is_dir() else ".venv"
         armar = '{ [ "$antes" ] && [ -x %s/bin/python ] || python3 -m venv --clear %s; }' % (venv, venv)
         pip = venv + "/bin/pip install -q --disable-pip-version-check "
         pedidos = [x for x in ("requirements.txt", "requirements-dev.txt", "requirements-test.txt",
                                "dev-requirements.txt") if hay(x)]
+        propia = rama or d == proy.raiz      # y no una de tantas, que puede ni hacer falta
         pedidos += ["requirements/" + x for x in (
             "base.txt", "requirements.txt", "requirements-dev.txt", "requirements-test.txt", "requirements-tests.txt",
-            "dev.txt", "test.txt", "tests.txt") if hay("requirements/" + x)]
+            "dev.txt", "test.txt", "tests.txt") if propia and hay("requirements/" + x)]
         if pedidos:
             aca += [armar, pip + " ".join("-r " + x for x in pedidos)]
-        elif hay("pyproject.toml") and dice("pyproject.toml", r"^\[(project|build-system)\]"):
-            texto = (d / "pyproject.toml").read_text("utf-8", "replace")
+        elif propia and re.search(r"^\[(project|build-system)\]", texto, re.M) and hay("pyproject.toml"):
             extras = ",".join(_extras(texto, "project.optional-dependencies"))
             grupos = "".join(" --group " + x for x in _extras(texto, "dependency-groups"))
             aca += [armar, pip + "-U pip", "{ %s-e '.%s'%s pytest || { echo 'Si se instala de otra forma: preparar "
@@ -360,10 +368,14 @@ def _huella(*datos):
     return hashlib.sha256(b"\0".join(datos)).hexdigest()[:20]
 
 
-def _corepack(cual, congelado):
-    """Con la versión que pide el proyecto, y a mano para sus scripts: node_modules/.bin está en el PATH."""
-    return ["npx --yes corepack@latest %s install %s" % (cual, congelado), "mkdir -p node_modules/.bin",
-            "npx --yes corepack@latest enable --install-directory node_modules/.bin " + cual]
+def _con_npx(cual, version, congelado):
+    """Instala con la versión que pide el proyecto y se la deja a mano a sus scripts, en node_modules/.bin, que
+    está en el PATH. Sin corepack: el de ahora no anda con Node 18 ni 20."""
+    paquete = cual + (version and "@" + version)
+    if re.match(r"yarn@([2-9]|\d\d)", paquete):
+        paquete = "@yarnpkg/cli-dist" + paquete[4:]
+    return "npx --yes -p %s -c '%s install %s && mkdir -p node_modules/.bin && " \
+           "ln -sf \"$(command -v %s)\" node_modules/.bin/'" % (paquete, cual, congelado, cual)
 
 
 # paso CARPETA HUELLA COMANDO, con la marca al lado de la copia. Si falta, está vacía (se cortó la luz) o

@@ -928,7 +928,7 @@ def t_copia_irse_de_golpe():
     red = Wifi("d", mbs=2)
     c = Caso("golpe", pcs="d", redes={"d": red})
     (c.p / "pesado").write_bytes(os.urandom(60_000_000))
-    copias = lambda: en_pc("d", "pgrep -f '[r]sync.*proyecto-golpe'")     # noqa: E731
+    copias = lambda: en_pc("d", "readlink /proc/[0-9]*/cwd | grep proyecto-golpe")     # noqa: E731
     aca = lambda: subprocess.run(["pgrep", "-f", "rsync.*%s" % c.p], stdout=subprocess.PIPE).stdout     # noqa: E731
     for terminal in (False, True):
         ella, nuestra = os.openpty()

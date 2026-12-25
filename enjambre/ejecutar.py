@@ -112,7 +112,6 @@ class Ejecutor:
             # Compose usa el nombre de la carpeta, y ese lo pueden compartir dos copias y un proyecto de esa PC.
             env["COMPOSE_PROJECT_NAME"] = re.sub(r"[^a-z0-9_-]", "-", (
                 "%s-c%d" % (self.proy.clave, self._c["n"])).lower()).lstrip("_-")
-            env.update(COREPACK_ENABLE_AUTO_PIN="0", COREPACK_ENABLE_DOWNLOAD_PROMPT="0")
         return {"uid": uid or base.uid_alla(t), "dir": dir_, "cmd": comando, "cpus": t["cpus"],
                 "memoria": t["memoria"], "gpu": bool(t["gpu"]), "limite": t["opciones"].get("limite"),
                 "login": not pc.local, "antes": pc.antes, "quien": socket.gethostname(),
