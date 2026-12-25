@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+import warnings
 from pathlib import Path
 from unittest import mock
 
@@ -471,7 +472,8 @@ class Agente(unittest.TestCase):
 
     def test_matan_la_parte_conectada_de_esta_pc(self):
         """Un «pkill python3» de la propia tarea: vuelve a entrar y sigue."""
-        with mock.patch.dict(os.environ, HOME=str(self.d)):
+        with mock.patch.dict(os.environ, HOME=str(self.d)), warnings.catch_warnings():
+            warnings.simplefilter("ignore", ResourceWarning)
             salida = []
             fin = red.correr(PC("aca"), {"uid": "x-1", "dir": "", "cmd": "echo UNO; ps -o pid= --ppid %d | xargs kill -9; sleep 1; "
                                          "echo DOS" % os.getpid()}, lambda canal, datos: salida.append(datos))
