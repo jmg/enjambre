@@ -20,6 +20,7 @@ SILENCIO = 12    # s sin noticias: se tira esa conexión y se abre otra
 FRESCA = 4       # s que vale una medida
 PASADA = 15      # s más que se la puede usar mientras otro enjambre toma la nueva
 MIDIENDO = threading.Lock()
+FALLAS = {}             # veces seguidas que cada PC no contestó, en este proceso
 
 # Con esto no sirve insistir: no es la señal.
 SIN_VUELTA = ("Permission denied", "Host key verification failed", "Too many authentication failures")
@@ -136,13 +137,18 @@ def _medidas(pcs, fresca):
     with base.abrir() as con:
         filas = {f["pc"]: dict(f) for f in con.execute("SELECT * FROM medidas")}
         viejas = [p for p in pcs if p.nombre not in filas or _me_toca(con, filas[p.nombre], fresca)]
+    hay_otra = any(p.nombre in filas and not filas[p.nombre]["error"] for p in pcs)
 
     def una(pc):
-        # Una que ya estaba apagada no tiene que demorar cada comando.
-        seguia = len(pcs) > 1 and pc.nombre in filas and filas[pc.nombre]["error"]
+        # Una que ya estaba apagada no tiene que demorar cada comando. Pero puede ser que esté lenta, y
+        # con 2 s no volvería nunca: con todo el tiempo si no hay otra, y si hay, una de cada tres veces.
+        apurada = hay_otra and pc.nombre in filas and filas[pc.nombre]["error"] and FALLAS.get(pc.nombre, 0) % 3 < 2
         try:
-            return pc.nombre, medir(pc, 2 if seguia else 6), None
+            m = medir(pc, 2 if apurada else 6)
+            FALLAS.pop(pc.nombre, None)
+            return pc.nombre, m, None
         except (Perdida, OSError, ValueError) as e:
+            FALLAS[pc.nombre] = FALLAS.get(pc.nombre, 0) + 1
             return pc.nombre, None, str(e)
     if viejas:
         with ThreadPoolExecutor(len(viejas)) as grupo:

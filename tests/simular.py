@@ -49,6 +49,7 @@ class Wifi:
 
     def __init__(self, pc, mbs=25):
         self.pc, self.mbs, self.mudo, self.cortado, self.pasados, self.abiertas = pc, mbs, False, False, 0, set()
+        self.tarda = 0          # segundos hasta que contesta una conexión nueva
         self.puerto = asyncio.run_coroutine_threadsafe(self._abrir(), LAZO).result(5)
 
     async def _abrir(self):
@@ -59,6 +60,7 @@ class Wifi:
         if self.cortado:
             w.transport.abort()
             return
+        await asyncio.sleep(self.tarda)
         try:
             r2, w2 = await asyncio.open_connection(IPS[self.pc], 22)
         except OSError:
@@ -1965,6 +1967,21 @@ def t_raro_disco_lleno_antes_de_arrancar():
         igual((cod, o), (0, "sim-b\n"), e)
     finally:
         en_pc("e", "rm ~/lleno")
+
+
+def t_raro_vuelve_muy_lenta():
+    """Falló una vez y ahora tarda 3 s en contestar: no se la puede dar por apagada para siempre."""
+    for nombre, andan in (("lenta", ""), ("lenta2", "b")):
+        redes = {pc: Wifi(pc) for pc in "bd"}
+        for pc in set(redes) - set(andan):
+            redes[pc].cortar()
+        c = Caso(nombre, pcs="bd", redes=redes)
+        p = c.abrir("correr", "--sin-copiar", "--cpus", "1", "--en", "sim-d", "hostname")
+        hasta(lambda: "ninguna PC contesta" in "".join(f.read_text() for f in c.dir.glob("datos/registros/*.log")), que="no contestar")
+        redes["d"].tarda = 3
+        redes["d"].volver()
+        o, e = p.communicate(timeout=con_carga(120))
+        igual((p.returncode, o), (0, b"sim-d\n"), e.decode())
 
 
 def t_zz_pc_apagada_y_congelada():
