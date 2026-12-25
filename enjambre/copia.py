@@ -33,7 +33,7 @@ COPIAS = "enjambre-copias"
 # Lo que cambió justo mientras rsync lo leía.
 MOVIDO = (r'read errors mapping|failed verification|(send_files failed to open|opendir|readlink_stat).*'
           r'(Is a directory|Not a directory|Too many levels of symbolic links)')
-COPIANDO = set()
+COPIANDO, CANDADO = set(), threading.Lock()
 
 
 def carpeta(proy, n):
@@ -73,6 +73,7 @@ def _matar(r):
 @atexit.register
 def _matar_todos():
     """Con --vivo se copia en un hilo suelto: al salir no puede quedar un rsync escribiendo allá."""
+    CANDADO.acquire()               # y que no arranque otro
     for r in list(COPIANDO):
         _matar(r)
 
@@ -86,10 +87,11 @@ def _rsync(pc, args, cortar=None, avisar=None):
 
     def intento():
         inicio = time.monotonic()
-        r = subprocess.Popen(orden, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        with CANDADO:
+            r = subprocess.Popen(orden, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+            COPIANDO.add(r)
         tubos = [None, None]
         hilo = threading.Thread(target=lambda: tubos.__setitem__(slice(None), r.communicate()), daemon=True)
-        COPIANDO.add(r)
         try:
             hilo.start()
             while hilo.is_alive():
@@ -109,7 +111,7 @@ def _rsync(pc, args, cortar=None, avisar=None):
         # Estas dos van antes de mirar el código: según quién termine primero, puede ser el de un corte.
         if r.returncode and re.search(r"No space left on device|Disk quota exceeded", texto):
             raise SinLugar("no le queda lugar en el disco")
-        if re.search(r"rsync: (command )?not found|not found: rsync", texto):
+        if r.returncode and re.search(r"rsync: (command )?not found|not found: rsync", texto):
             raise SinLugar("le falta rsync: sudo apt install rsync")
         if r.returncode in (10, 12, 30, 35, 255):
             lineas = [x for x in texto.splitlines() if not x.startswith("rsync")] or texto.splitlines()
