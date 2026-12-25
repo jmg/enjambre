@@ -1997,7 +1997,7 @@ def t_raro_disco_lleno_antes_de_arrancar():
 
 def t_raro_vuelve_muy_lenta():
     """Falló una vez y ahora tarda 3 s en contestar: no se la puede dar por apagada para siempre."""
-    for nombre, andan in (("lenta", ""), ("lenta2", "b")):
+    for nombre, andan in (("vuelve", ""), ("vuelve2", "b")):
         redes = {pc: Wifi(pc) for pc in "bd"}
         for pc in set(redes) - set(andan):
             redes[pc].cortar()
