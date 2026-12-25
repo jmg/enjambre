@@ -884,7 +884,7 @@ def t_raro_una_sola_pc_vuelve_tarde():
     red = Wifi("d")
     c = Caso("tarde", pcs="d", archivos={"x": "x"}, redes={"d": red}, tolerancia=10)
     p = c.abrir("correr", "--cpus", "1", "echo v >> ~/veces-tarde; echo intento-$(wc -l < ~/veces-tarde); sleep 7; echo FIN")
-    hasta(lambda: en_pc("d", "cat ~/veces-tarde"), que="arrancar")
+    hasta(lambda: "intento-1" in "".join(f.read_text() for f in c.dir.glob("datos/registros/*.log")), que="arrancar")
     red.mudo = True
     time.sleep(22)
     red.volver()

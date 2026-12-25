@@ -94,7 +94,8 @@ class Ejecutor:
         self.mostrar(canal, datos)
 
     def esperar_lugar(self):
-        avisado, dicho = time.monotonic() + 3, None
+        llego = time.monotonic()
+        avisado, dicho = llego + 3, None
         while True:
             if self.cortar():
                 raise Cancelada
@@ -114,7 +115,8 @@ class Ejecutor:
             buenas, errores = red.medidas(disponibles)
             razones = {p.nombre: reparto.imposible(pedido, reparto.capacidad(p, buenas[p.nombre], []))
                        for p in posibles if p.nombre in buenas}
-            if o.get("perdidas") and None not in razones.values():      # ninguna otra contesta y puede: que vuelva la que vuelva
+            # Ninguna otra contesta y puede, o hace rato que no tiene lugar: que vuelva la que vuelva.
+            if o.get("perdidas") and (None not in razones.values() or time.monotonic() - llego > reparto.PACIENCIA):
                 o["excluir"] = sorted(set(o["excluir"]) - set(o.pop("perdidas")))
                 base.poner(self.id, opciones=json.dumps(o))
                 continue
@@ -144,6 +146,8 @@ class Ejecutor:
                     "ninguna PC contesta (%s)" % "; ".join("%s: %s" % x for x in errores.items()) if posibles else \
                     "en pausa: %s. Para que siga: enjambre pc activar %s" % (", ".join(en_pausa), en_pausa[0])
                 texto += ". Las otras no sirven: " + sin_datos if sin_datos else ""
+                fallaron = set(pedido["excluir"]) - set(o.get("perdidas", ()))
+                texto += ". Ya fallaron: " + ", ".join(sorted(fallaron)) if fallaron else ""
                 if texto != dicho:
                     self.avisar(texto)
                     dicho = texto

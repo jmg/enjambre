@@ -270,14 +270,19 @@ def ruta_valida(ruta, escrita=True):
 
 
 def adentro(proy, aca, ruta):
-    """Un enlace, del repo o traído antes, no puede llevar lo que se trae a otro lado."""
-    madres = ruta_valida(ruta, False).split("/")[:-1]
+    """Un enlace, del repo o traído antes, no puede llevar lo que se trae a otro lado, ni adentro de un .git o un .venv."""
+    ruta = ruta_valida(ruta, False)
+    madres = ruta.split("/")[:-1]
     for i in range(len(madres) + 1):
         patron = "/".join(madres[:i])
         for x in [aca / patron, *(aca.glob(patron) if patron else ())]:
             real = x.resolve()
             if proy.raiz not in (real, *real.parents):
                 raise Error("No traigo nada a %s: es un enlace que sale del proyecto." % x)
+    for x in [aca.joinpath(*madres), *(y.parent for y in aca.glob(ruta))] if madres else []:
+        real, propias = x.resolve().relative_to(proy.raiz), {".git", ".venv", "venv"}
+        if propias & set(real.parts) and not propias & set(x.relative_to(aca).parts):
+            raise Error("No traigo nada a %s: es un enlace a %s." % (x, real))
 
 
 # -R: con «paquetes/*/dist» cada uno va a su carpeta. -u: lo que acá es más nuevo lo trajo otra parte,
@@ -298,8 +303,13 @@ def no_se_trae(proy, ruta):
     return [".git", ".venv", "venv"] + CLAVES_NO if rutas <= ignoradas and proy.subcarpeta not in ignoradas else propias
 
 
+def _con_lo_de_adentro(reglas):
+    """Con «*/*» se llega a lo de adentro de una carpeta sin pasar por ella."""
+    return [y for x in reglas for y in (x, x + "/**")]
+
+
 def _filtrar(reglas):
-    return ["--include=" + x for x in CLAVES_SI] + ["--exclude=" + x for x in reglas]
+    return ["--include=" + x for x in _con_lo_de_adentro(CLAVES_SI)] + ["--exclude=" + x for x in _con_lo_de_adentro(reglas)]
 
 
 def _marca(proy, n):
@@ -326,7 +336,7 @@ def traer(pc, proy, n, rutas, destino=None, cortar=None, avisar=None):
                 # Por la fecha de cambio y no la de modificación, que cp -p conserva. Lo que no se trae no puede estar
                 # en la lista: rsync da error.
                 buscar = 'find "$@" \\( %s \\) ! \\( %s \\) -prune -o ! -type d -cnewer "$0" -print0' % (
-                    _en_find(fuera + [x + "/*" for x in fuera]), _en_find(CLAVES_SI))      # lo segundo, por «*/*»
+                    _en_find(_con_lo_de_adentro(fuera)), _en_find(_con_lo_de_adentro(CLAVES_SI)))
                 # Los comodines, sin comillas. Con xargs, porque pueden dar más nombres de los que entran en una orden.
                 listar = "(cd %s && printf '%%s\\0' ./%s | xargs -0 sh -c %s \"$HOME\"/%s) > %s.lista 2>/dev/null; " % (
                     shlex.quote(carpeta(proy, n)), re.sub(r"[^*?\[\]]+", lambda x: shlex.quote(x.group(0)), ruta),

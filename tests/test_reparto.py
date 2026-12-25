@@ -1044,6 +1044,56 @@ class ColaCargada(unittest.TestCase):
                 e.correr()
             self.assertEqual((corrio, base.tarea(e.id)["estado"]), (corren, "lista"), base.tarea(e.id)["nota"])
 
+    def test_vuelve_si_la_otra_nunca_tiene_lugar(self):
+        """La otra contesta y podría, pero su memoria la usa un programa que no es de enjambre."""
+        config.ARCHIVO.write_text("[pc a]\n[pc b]\n")
+        corrio = []
+
+        def intento(e, pc, t):
+            corrio.append(pc.nombre)
+            if len(corrio) == 1:
+                raise red.Suelta("se reinició")
+            return {"codigo": 0, "motivo": None}
+
+        def medir(pc, espera):
+            return {**medida(disp=28000 if pc.nombre == "a" else 1100), "activos": []}
+        with mock.patch.object(red, "medir", medir), mock.patch.object(ejecutar.Ejecutor, "_intento", intento), \
+                mock.patch.object(reparto, "PACIENCIA", 2):
+            e = ejecutar.Ejecutor(self.crear()["id"], self.proy)
+            reloj = threading.Timer(40, e.cancelar.set)
+            reloj.start()
+            self.addCleanup(reloj.cancel)
+            e.correr()
+        self.assertEqual((corrio, base.tarea(e.id)["estado"]), (["a", "a"], "lista"))
+
+    def test_dice_cual_ya_fallo(self):
+        """Una se perdió y no vuelve, la otra no pudo instalar: el aviso dice las dos cosas."""
+        config.ARCHIVO.write_text("[pc a]\n[pc b]\n")
+        corrio, dijo = [], []
+
+        def intento(e, pc, t):
+            corrio.append(pc.nombre)
+            raise red.Perdida("timed out") if pc.nombre == "a" else red.SinLugar("no se pudieron instalar las dependencias")
+
+        def medir(pc, espera):
+            if pc.nombre == "a" and corrio:
+                raise red.Perdida("timed out")
+            return {**medida(uso=0 if pc.nombre == "a" else .5), "activos": []}
+        e = ejecutar.Ejecutor(self.crear()["id"], self.proy)
+
+        def avisar(texto):
+            dijo.append(texto)
+            if "contesta" in texto:
+                e.cancelar.set()
+        with mock.patch.object(red, "medir", medir), mock.patch.object(ejecutar.Ejecutor, "_intento", intento), \
+                mock.patch.object(e, "avisar", avisar):
+            reloj = threading.Timer(40, e.cancelar.set)
+            reloj.start()
+            self.addCleanup(reloj.cancel)
+            e.correr()
+        self.assertEqual(corrio, ["a", "b"])
+        self.assertIn("ninguna PC contesta (a: timed out). Ya fallaron: b", dijo)
+
     def test_dos_veces_los_tests_del_mismo_proyecto(self):
         def turno(raiz, **k):
             r = [tarea("x", 1, una_por_pc=True, raiz="/p")]
@@ -1424,6 +1474,41 @@ chmod +x "$4/bin/pip" """)
             for d in "ab":
                 hay = sorted(str(x.relative_to(r / (d + str(i)))) for x in (r / (d + str(i))).rglob("*") if x.is_file())
                 self.assertEqual([x for x in hay if x != "tests/test_a.py"], espero, (d, ruta))
+
+    def test_comodin_que_entra_en_lo_instalado(self):
+        """«*/*» nombra lo de adentro sin pasar por la carpeta: rsync daba error y no venía nada, y uno viejo lo mezclaba."""
+        mias = [".venv/lib/x", "venv/lib/x", "node_modules/m.json", "web/venv/lib/x"]
+        for x in mias:
+            self.poner(x, "de acá")
+            os.utime(str(self.aca / x), (1, 1))
+        self.llevar()
+        hace = "mkdir -p web/lib xvenv/lib sal/.env.test; for x in %s web/lib/x web/m.json xvenv/lib/x sal/.env.test/x; do mkdir -p ${x%%/*}; echo de allá > $x; done" % " ".join(mias)
+        self.en_alla(copia.poner_marca(self.proy(), 0) + hace)
+        for destino in (self.aca / "enjambre-resultados/1", None):
+            self.assertEqual(self.traer("*/lib", "*/*.json", "sal", "*/*/lib", destino=destino), ["*/*/lib"])
+            hay = {str(x.relative_to(destino or self.aca)) for x in (destino or self.aca).rglob("*") if x.is_file()}
+            self.assertEqual({x for x in hay if "enjambre-resultados" not in x} - set(mias if not destino else ()),
+                             {"web/lib/x", "web/m.json", "xvenv/lib/x", "sal/.env.test/x"})
+        self.assertEqual({(self.aca / x).read_text() for x in mias}, {"de acá"})
+
+    def test_enlace_a_lo_que_no_se_toca(self):
+        """No sale del proyecto, pero lleva a los programas de git o al .venv de acá."""
+        for nombre, a in (("g", ".git"), ("env", ".venv"), ("v", "web/venv")):
+            self.poner(a + "/hooks/x", "de acá")
+            os.utime(str(self.aca / a / "hooks/x"), (1, 1))
+            (self.aca / nombre).symlink_to(a)
+            self.llevar()
+            self.en_alla("mkdir -p %s/hooks; echo de allá > %s/hooks/x" % (a, a))
+            for ruta in (nombre + "/hooks", "*/hooks"):
+                self.assertRaises(Error, self.traer, ruta)
+            self.assertEqual((self.aca / a / "hooks/x").read_text(), "de acá")
+            self.en_alla("mkdir -p dist; touch dist/x")
+            self.assertEqual(self.traer(nombre, "*/x"), [])         # el enlace, sí, y no molesta a lo demás
+            (self.aca / nombre).unlink()
+        shutil.move(str(self.aca / ".venv"), str(self.aca / "venv"))
+        (self.aca / ".venv").symlink_to("venv")
+        self.assertEqual(self.traer(".venv/hooks"), [])             # y si lo nombran
+        self.assertEqual((self.aca / "venv/hooks/x").read_text(), "de allá\n")
 
     def test_comodin_con_muchos_archivos(self):
         """Más nombres de los que entran en una orden. Con esa pila, el tope es de 128 KB."""
