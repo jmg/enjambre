@@ -226,16 +226,20 @@ class Ejecutor:
                     parar.wait(1)
         p.terminate()
         p.wait()
+        p.stdin.close()
 
     def _tunel(self, pc, puertos):
-        orden = red.ssh(pc, tunel=True) + ["-N", "-o", "ExitOnForwardFailure=yes"]
+        """Allá corre un cat, en vez de usar -N: si matan a enjambre, el cat se queda sin entrada y ssh sale."""
+        orden = red.ssh(pc, tunel=True) + ["-o", "ExitOnForwardFailure=yes"]
         for aca, alla in puertos:
             orden += ["-L", "127.0.0.1:%d:127.0.0.1:%d" % (aca, alla)]
-        p = subprocess.Popen(orden + [pc.ssh], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        p = subprocess.Popen(orden + [pc.ssh, "exec cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                              stderr=subprocess.PIPE, start_new_session=True)
         time.sleep(1)
         if p.poll() is not None:
             raise Error("No pude abrir el puerto: " + p.stderr.read().decode("utf-8", "replace").strip()[-300:])
+        # ssh escribe una línea por conexión rechazada. Si nadie las lee, a las mil se cuelga.
+        threading.Thread(target=lambda: [None for _ in p.stderr], daemon=True).start()
         for aca, _ in puertos:
             self.avisar("abierto en http://localhost:%d" % aca)
         return p
