@@ -138,12 +138,15 @@ def memoria():
 
 
 def placas():
+    """None si nvidia-smi no llegó a contestar: no es lo mismo que no tener."""
     try:
         r = subprocess.run(
             ["nvidia-smi", "--query-gpu=name,memory.total,memory.free,utilization.gpu",
              "--format=csv,noheader,nounits"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=4)
-    except (OSError, subprocess.TimeoutExpired):
+    except subprocess.TimeoutExpired:
+        return None
+    except OSError:
         return []
     salida = []
     if r.returncode == 0:
@@ -186,11 +189,11 @@ def medir():
     uso = 1 - (quieto2 - quieto) / float(max(1, total2 - total))
     vivos = activos()
     mem, disponible = memoria()     # justo después de lo que usa cada tarea: las dos cosas se restan
-    disco = os.statvfs(os.path.expanduser("~"))
+    disco, gpus = os.statvfs(os.path.expanduser("~")), placas()
     return {
         "host": os.uname().nodename, "cpus": len(os.sched_getaffinity(0)),
         "uso": round(min(1, max(0, uso)), 3), "carga": os.getloadavg()[0],
-        "memoria": mem, "disponible": disponible, "gpus": placas(),
+        "memoria": mem, "disponible": disponible, "gpus": gpus or [], "placa_muda": gpus is None,
         "disco_libre": disco.f_bavail * disco.f_frsize // 1048576,
         "python": sys.version.split()[0], "activos": vivos,
         "arranque": leer("/proc/sys/kernel/random/boot_id").strip()}

@@ -1,7 +1,11 @@
+import http.client
+import errno
 import contextlib
 import io
 import json
 import os
+import resource
+import socketserver
 import re
 import sqlite3
 import shutil
@@ -14,15 +18,13 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler
 import warnings
 from pathlib import Path
 from unittest import mock
 
-from enjambre import base, cli, config, copia, ejecutar, partir, red, reparto
-
-from enjambre import base, config, copia, partir, red, reparto
-
-from enjambre import agente, base, config, copia, partir, red, reparto
+from enjambre import (agente, base, cli, config, copia, datos, ejecutar, ia, modelos, partir, red, repartidor,
+                      reparto)
 from enjambre.config import PC, Error
 from enjambre.ejecutar import Ejecutor
 
@@ -117,12 +119,90 @@ class Reparto(unittest.TestCase):
         self.assertIsNone(self.turno("1", [tarea("1", gpu=True, gpu_memoria=5500)], m))
         self.assertIn("GPU", reparto.imposible(tarea("1", gpu=True), reparto.capacidad(A, m["a"], [])))
 
+    def test_placa_que_no_llego_a_contestar(self):
+        muda = reparto.capacidad(A, {**medida(), "placa_muda": True}, [])
+        self.assertIsNone(reparto.imposible(tarea("t", gpu=True), muda))
+        self.assertFalse(reparto.cabe(tarea("t", gpu=True), muda))
+        self.assertTrue(reparto.cabe(tarea("t"), muda))
+
     def test_una_por_pc_y_excluidas(self):
         m = {"a": medida(), "b": medida(uso=.9)}
         r = {"a": [tarea("x", 1, grupo="g")]}
         self.assertEqual(self.turno("1", [tarea("1", 1, grupo="g", una_por_pc=True)], m, r), "b")
         self.assertEqual(self.turno("1", [tarea("1", excluir=["a"])], m), "b")
         self.assertIsNone(self.turno("1", [tarea("1", en="c")], m))
+
+
+    def test_carpeta_compartida(self):
+        """Primero la PC del disco, aunque esté más cargada; después esta, si la montó. Las otras, nunca."""
+        disco, aca = PC("disco", "d", datos="/datos", datos_id="1", preferencia=-9), PC("aca", "", datos="/home/x/datos")
+        m = {"disco": medida(uso=.9), "aca": medida(), "b": medida()}
+        leer, llena = [tarea("1", datos="leer")], {"disco": [tarea("x", 12)]}
+        pcs = (aca, B, disco)
+        self.assertEqual(self.turno("1", leer, m, pcs=pcs), "disco")
+        self.assertEqual(self.turno("1", leer, m, llena, pcs=pcs), "aca")
+        self.assertIsNone(self.turno("1", leer, m, llena, pcs=(PC("aca", ""), B, disco)))
+        self.assertIsNone(self.turno("1", [tarea("1", datos="escribir")], m, llena, pcs=pcs))
+        self.assertIn(self.turno("1", [tarea("1")], m, pcs=pcs), ("aca", "b"))
+
+
+class Datos(unittest.TestCase):
+    def setUp(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.d = Path(t.name).resolve()
+        (self.d / "montajes").write_text("")
+        for p in (mock.patch.dict(os.environ, HOME=str(self.d)), mock.patch.object(config, "MONTAJES", self.d / "montajes"),
+                  mock.patch.object(config, "DIR_CONFIG", self.d), mock.patch.object(config, "ARCHIVO", self.d / "config.ini")):
+            p.start()
+            self.addCleanup(p.stop)
+        (self.d / "config.ini").write_text("[pc aca]\n[pc a]\nssh = ana@a\nactiva = no\n[pc b]\nssh = b\n")
+
+    def test_config_y_montaje(self):
+        self.assertRaises(Error, config.disco)
+        config.poner_datos("b", "/vieja", "m0", True)
+        config.poner_datos("a", "/mis datos", "m1", False)
+        self.assertEqual([(p.nombre, p.datos, p.datos_id) for p in config.pcs(True)],
+                         [("aca", "", ""), ("a", "/mis datos", "m1"), ("b", "", "")])
+        linea = "ana@a:%s/. %s/datos fuse.sshfs %s,nosuid,user_id=1000 0 0\n"
+        for origen, modo, espero in (("/mis\\040datos", "rw", str(self.d / "datos")), ("/mis\\040datos", "ro", ""), ("/otra", "rw", "")):
+            (self.d / "montajes").write_text("proc /proc proc rw 0 0\n" + linea % (origen, self.d, modo))
+            self.assertEqual(config.pcs()[0].datos, espero)
+
+    def test_orden_sshfs(self):
+        orden = datos.orden_sshfs(PC("a", "ana@a", ["-o", "Ciphers=x,y"], tolerancia=60, datos="/mis datos"), "/p")
+        self.assertEqual(orden[:3], ["sshfs", "ana@a:/mis datos/.", "/p"])
+        self.assertIn("Ciphers=x\\,y", orden[4])
+        self.assertRaises(Error, datos.orden_sshfs, PC("a", "a", ["-F", "/mi carpeta/ssh"], datos="/d"), "/p")
+        for tolerancia in (10, 17, 90, 300):       # un corte de esa duración: TCP puede volver recién al doble
+            orden = datos.orden_sshfs(PC("a", "a", tolerancia=tolerancia, datos="/d"), "/p")[4]
+            cada, veces = map(int, re.search("ssh -o ServerAliveInterval=(\\d+) -o ServerAliveCountMax=(\\d+) ", orden).groups())
+            self.assertGreater(cada * (veces + 1), 2 * tolerancia + 1)
+
+    def test_consejos_sin_peligro(self):
+        """Sobre una carpeta que ya existe nunca se aconseja cambiarle el dueño."""
+        for codigo, va, no_va in ((errno.ENOENT, "$USER /etc'", "compartida"), (errno.EACCES, "$USER /etc/compartida'", "/etc'"),
+                                  (errno.ENOTDIR, "ser una carpeta", "sudo"), (errno.ENOSPC, "lugar", "sudo")):
+            with mock.patch.object(datos, "mirar", side_effect=OSError(codigo, "no")), self.assertRaises(Error) as e:
+                datos._alla(PC("a", "a", datos="/etc"), "marca")
+            self.assertIn(va, str(e.exception))
+            self.assertNotIn(no_va, str(e.exception))
+
+    def test_comando_con_opciones_perdidas(self):
+        for partes in (["./una.sh", "--datos-escribir"], ["make", "test", "--una-vez"], ["./una.sh", "--datos", "/x"]):
+            with self.assertRaises(Error) as e:
+                cli.comando_de(partes)
+            self.assertIn("-- " + " ".join(partes), str(e.exception))
+            self.assertEqual(cli.comando_de(["--", *partes]), " ".join(partes))
+        self.assertEqual(cli.comando_de(["./una.sh --datos"]), "./una.sh --datos")
+        self.assertEqual(cli.comando_de(["npm", "test", "--", "--silent"]), "npm test -- --silent")
+
+    def test_no_toca_una_carpeta_con_cosas(self):
+        (self.d / "datos").mkdir(0o755)
+        (self.d / "datos/x").write_text("")
+        with self.assertRaises(Error), mock.patch("subprocess.run", side_effect=AssertionError):
+            datos._montar(PC("a", "a", datos="/d"))
+        self.assertEqual((self.d / "datos").stat().st_mode & 0o777, 0o755)
 
 
 class Carpeta(unittest.TestCase):
@@ -1131,6 +1211,18 @@ class Agente(unittest.TestCase):
         hasta(lambda: f.exists() and f.read_text().endswith("\n"), nombre)
         return f.read_text().split()
 
+    def test_nombre_de_proceso_que_no_es_utf8(self):
+        """Linux lo corta en 15 bytes, aunque caiga en el medio de una letra."""
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "stat").write_bytes(b"7 (aaaaaaaaaaaaaa\xc3) S 1 7 7")
+            self.assertEqual(agente.leer(d + "/stat").rsplit(")", 1)[1].split(), ["S", "1", "7", "7"])
+
+    def test_nvidia_smi_lento(self):
+        with mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired("nvidia-smi", 4)):
+            self.assertIsNone(agente.placas())
+        with mock.patch("subprocess.run", side_effect=FileNotFoundError):
+            self.assertEqual(agente.placas(), [])
+
     def test_no_queda_nada_suelto_y_corre_como_siempre(self):
         """Lo que se suelta solo, un proceso con un nombre cortado al medio, y las señales."""
         shutil.copy("/bin/sleep", self.d / ("a" * 14 + "ñ"))
@@ -1275,6 +1367,259 @@ class Agente(unittest.TestCase):
             fin = red.correr(PC("aca"), {"uid": "x-1", "dir": "", "cmd": "echo UNO; ps -o pid= --ppid %d | xargs kill -9; sleep 1; "
                                          "echo DOS" % os.getpid()}, lambda canal, datos: salida.append(datos))
         self.assertEqual((fin["codigo"], b"".join(salida)), (0, b"UNO\nDOS\n"))
+
+
+def modelo(nombre="m:latest", huella="a" * 12, bytes_=4 << 30):
+    return {"nombre": nombre, "ruta": "/r/" + nombre, "bytes": bytes_, "huella": huella}
+
+
+def hallado(*lista, pedido=None, **k):
+    return {"casa": "/home/ana", "arquitectura": "x86_64", "libc": "glibc 2.39", "modelos": list(lista), "sin_permiso": [],
+            "pedido": pedido, **k}
+
+
+class IA(unittest.TestCase):
+    def replica(self, nombre, velocidad, en_curso=0, lugares=2):
+        r = repartidor.Replica(nombre, "/x")
+        r.velocidad, r.en_curso, r.lugares = velocidad, en_curso, lugares
+        return r
+
+    def test_a_cual_va_cada_pedido(self):
+        rapida, lenta = self.replica("rapida", 50), self.replica("lenta", 5)
+        self.assertIs(repartidor.elegir([lenta, rapida]), rapida)
+        rapida.en_curso = 5
+        self.assertIs(repartidor.elegir([lenta, rapida]), rapida)           # así y todo termina antes
+        rapida.en_curso = 20
+        self.assertIs(repartidor.elegir([lenta, rapida]), lenta)
+        rapida.en_curso, lenta.en_curso = 0, 1
+        self.assertIs(repartidor.elegir([lenta, rapida], lenta), lenta)     # ya tiene leída la charla
+        lenta.en_curso = 2
+        self.assertIs(repartidor.elegir([lenta, rapida], lenta), rapida)    # llena
+        self.assertIs(repartidor.elegir([rapida], lenta), rapida)           # se cayó
+        self.assertIsNone(repartidor.elegir([]))
+
+    def test_reconoce_la_charla(self):
+        def clave(*mensajes):
+            return repartidor.charla(json.dumps({"messages": [{"role": r, "content": c} for r, c in mensajes]}))
+        uno = clave(("system", "s"), ("user", "hola"))
+        self.assertEqual(uno, clave(("system", "s"), ("user", "hola"), ("assistant", "qué tal"), ("user", "bien")))
+        self.assertNotEqual(uno, clave(("system", "s"), ("user", "chau")))
+        for raro in (b"", b"[]", b"{", b'{"messages": [1]}', b'{"messages": 5}', b'{"input": "x"}'):
+            self.assertIsNone(repartidor.charla(raro), raro)
+
+    def test_que_modelo_es(self):
+        aca, alla = modelo("Coder:latest"), modelo("coder:latest", "b" * 12)
+        r = ia.resolver("coder", {"b": hallado(alla), "aca": hallado(aca), "c": hallado(modelo("copia.gguf"))}, "aca")
+        self.assertEqual((r["huella"], set(r["donde"]), r["distintos"]), (aca["huella"], {"aca", "c"}, ["b"]))
+        self.assertEqual(ia.resolver("coder", {"b": hallado(modelo("coder:7b"))}, "aca")["donde"], {"b": "/r/coder:7b"})
+        self.assertEqual(ia.resolver("x.gguf", {"b": hallado(alla, pedido=modelo("x.gguf", "c" * 12))}, "aca")["donde"], {"b": "/r/x.gguf"})
+        for lista, dice in (([modelo("coder:7b"), modelo("coder:3b", "b" * 12)], "varios"), ([modelo("otro:1b")], "otro:1b"), ([], "gguf")):
+            with self.assertRaisesRegex(Error, dice):
+                ia.resolver("coder", {"b": hallado(*lista)}, "aca")
+        with self.assertRaisesRegex(Error, "no existe"):
+            ia.resolver("x.gguf", {"b": hallado(pedido={"error": "no existe"})}, "aca")
+
+    def test_ruta_en_otra_pc(self):
+        with mock.patch.object(config, "buscar_pc", lambda n: PC(n, n)):
+            self.assertEqual(ia.partir_ruta("b:/datos/x.gguf"), (B, "/datos/x.gguf"))
+            self.assertEqual(ia.partir_ruta("b:x.gguf"), (B, "x.gguf"))
+            for otro in ("qwen:7b", "hf.co/ana/m:Q4", "/x/y.gguf", "coder"):
+                self.assertIsNone(ia.partir_ruta(otro), otro)
+
+    def test_si_entra(self):
+        pc, m = PC("a", "a", dejar_memoria=1000), medida(disp=9000, gpus=[GPU])
+        self.assertEqual(ia.memoria_que_pide(7000, pc, medida(disp=9000)), 7000)
+        self.assertIsNone(ia.memoria_que_pide(8001, pc, medida(disp=9000)))
+        self.assertEqual(ia.memoria_que_pide(7000, pc, m), 7000 - 3976)      # de los 5000 de la placa quedan 1024 libres
+        self.assertEqual(ia.memoria_que_pide(4000, pc, m), 1024)
+        self.assertIsNone(ia.memoria_que_pide(12000, pc, m))
+        m["disco_libre"], suyo, ajeno = 3000, {**modelo(), "donde": {"a": "/x"}}, {**modelo(), "donde": {"b": "/x"}}
+        self.assertIsNone(ia.por_que_no(pc, m, hallado(), suyo, 7000))
+        for d, que, pide, dice in ((hallado(), ajeno, 7000, "disco"), (hallado(), suyo, 12000, "no entra"),
+                                   (hallado(libc="glibc 2.31"), suyo, 1, "22.04"), (hallado(arquitectura="aarch64"), suyo, 1, "aarch64"),
+                                   (hallado(casa="/" + "x" * 80), suyo, 1, "larga")):
+            self.assertIn(dice, ia.por_que_no(pc, m, d, que, pide))
+        self.assertIn("para llama.cpp", ia.por_que_no(pc, {**m, "disco_libre": 100}, hallado(), suyo, 1))
+
+    def test_modelos_de_ollama(self):
+        with tempfile.TemporaryDirectory() as d:
+            for ruta, capas in (("registry.ollama.ai/library/coder/7b", ["model"]), ("registry.ollama.ai/ana/m/latest", ["license", "model"]),
+                                ("hf.co/ana/m/Q4", ["model"]), ("registry.ollama.ai/library/roto/1", ["license"])):
+                f = Path(d, "manifests", ruta)
+                f.parent.mkdir(parents=True)
+                f.write_text(json.dumps({"layers": [{"mediaType": "application/vnd.ollama.image." + c, "digest": "sha256:" + c} for c in capas]}))
+            Path(d, "manifests/registry.ollama.ai/library/coder/basura").write_text("{")
+            self.assertEqual(sorted(modelos.de_ollama(d)), [(n, d + "/blobs/sha256-model") for n in ("ana/m:latest", "coder:7b", "hf.co/ana/m:Q4")])
+
+    def test_ficha(self):
+        with tempfile.TemporaryDirectory() as d:
+            for nombre, datos in (("a", b"GGUF" + b"x" * 3000000), ("b", b"GGUF" + b"x" * 2999999 + b"y"), ("c", b"PK")):
+                Path(d, nombre).write_bytes(datos)
+            Path(d, "enlace").symlink_to("a")
+            a, b, enlace = (modelos.ficha(d + "/" + x) for x in ("a", "b", "enlace"))
+            self.assertEqual((a["huella"], a["bytes"], a["ruta"]), (enlace["huella"], 3000004, enlace["ruta"]))
+            self.assertNotEqual(a["huella"], b["huella"])
+            self.assertRaises(ValueError, modelos.ficha, d + "/c")
+
+    def test_programa_cambiado_o_a_medio_bajar(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(ia, "CARPETA", Path(d)), mock.patch.object(ia, "avisar"):
+            bueno, archivo = Path(d, "bueno"), Path(d, ia.ARCHIVO)
+            bueno.write_bytes(b"programa")
+            with mock.patch.object(ia, "SUMA", ia._suma(bueno)), mock.patch.object(ia, "URL", bueno.as_uri()):
+                archivo.write_bytes(b"progr")
+                self.assertEqual(ia.programa().read_bytes(), b"programa")
+                archivo.unlink()
+                bueno.write_bytes(b"Programa")
+                self.assertRaisesRegex(Error, "no lo uso", ia.programa)
+                bueno.unlink()
+                self.assertRaisesRegex(Error, "a mano", ia.programa)
+            self.assertEqual(os.listdir(d), [])
+
+    def test_lo_que_falta(self):
+        self.assertIn("apt install libgomp1", ia.explicar("falta \tlibgomp.so.1 => not found"))
+        self.assertIn("22.04", ia.explicar("falta ./llama-server: /lib/libc.so.6: version `GLIBC_2.38' not found (required by x)"))
+
+
+class Adelante(unittest.TestCase):
+    """El repartidor de «enjambre ia», con llama-server de mentira en este mismo proceso."""
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.dir, self.pedidos, self.listas = d.name, [], []
+        self.rep = repartidor.Repartidor(0, 1.5, self.listas.append)
+        self.addCleanup(self.rep.server_close)
+        self.addCleanup(self.rep.shutdown)
+        threading.Thread(target=self.rep.serve_forever, args=(.05,), daemon=True).start()
+
+    def prender(self, nombre, contestar=lambda pedido: {}):
+        """`contestar` recibe cada pedido y devuelve qué dar, o None para cortar la conexión."""
+        prueba = self
+
+        class Falso(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                prueba.pedidos.append(self)
+                d = contestar(self)
+                if d is not None:
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"total_slots": 2, "timings": {"predicted_per_second": 50}, **d}).encode())
+            do_POST = do_GET
+
+            def log_message(self, *_):
+                pass
+
+        class Servidor(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+            daemon_threads, request_queue_size = True, 512
+        s = Servidor(os.path.join(self.dir, nombre), Falso)
+        threading.Thread(target=s.serve_forever, args=(.05,), daemon=True).start()
+        self.addCleanup(s.server_close)
+        self.addCleanup(s.shutdown)
+        r = repartidor.Replica(nombre, s.server_address)
+        self.addCleanup(r.fin.set)
+        self.rep.sumar(r)
+        return r
+
+    def esperar(self, f):
+        fin = time.time() + 30
+        while not f():
+            self.assertLess(time.time(), fin)
+            time.sleep(.02)
+
+    def pedir(self, cuerpo="{}", camino="/v1/chat/completions", **cabeceras):
+        c = http.client.HTTPConnection("127.0.0.1", self.rep.server_port, timeout=60)
+        c._validate_path = lambda _: None
+        try:
+            c.putrequest("POST", camino)
+            for k, v in {"Content_Length": str(len(cuerpo)), **cabeceras}.items():
+                c.putheader(k.replace("_", "-"), v)
+            c.endheaders(cuerpo.encode())
+            r = c.getresponse()
+            return r.status, r.read().decode()
+        finally:
+            c.close()
+
+    def test_mide_de_nuevo_si_se_corta(self):
+        veces = []
+
+        def contestar(p):
+            if p.path == "/completion":
+                veces.append(1)
+                return None if len(veces) == 1 else {}
+            return {}
+        r = self.prender("a", contestar)
+        self.esperar(lambda: self.listas)
+        self.assertEqual((r.velocidad, r.lugares, len(veces)), (50, 2, 4))
+
+    def test_no_le_da_pedidos_antes_de_medirla(self):
+        sigue = threading.Event()
+        self.prender("a", lambda p: sigue.wait(20) and {} if p.path == "/props" else {})
+        self.esperar(lambda: any(p.path == "/props" for p in self.pedidos))
+        self.assertEqual(self.pedir()[0], 503)
+        sigue.set()
+        self.esperar(lambda: self.listas)
+        self.assertEqual(self.pedir()[0], 200)
+
+    def test_la_tolerancia_corre_desde_que_no_hay_ninguna(self):
+        """Un pedido que ya llevaba más que eso también espera a que la PC vuelva."""
+        def contestar(p):
+            if p.path == "/v1/chat/completions" and not hasattr(self, "corto"):
+                self.corto = time.sleep(2)          # más que la tolerancia
+                r.lista = False
+                threading.Timer(.2, setattr, (r, "lista", True)).start()
+                return None
+            return {}
+        r = self.prender("a", contestar)
+        self.esperar(lambda: self.listas)
+        self.assertEqual(self.pedir()[0], 200)
+
+    def test_llenas_esperan_su_turno(self):
+        """Más que la tolerancia, y sin mandarle a la PC más de JUNTOS."""
+        ahora, maximo, candado = [0], [0], threading.Lock()
+
+        def contestar(p):
+            if p.path != "/v1/chat/completions":
+                return {}
+            with candado:
+                ahora[0] += 1
+                maximo[0] = max(maximo[0], ahora[0])
+            time.sleep(.5)
+            with candado:
+                ahora[0] -= 1
+            return {}
+        self.prender("a", contestar)
+        self.esperar(lambda: self.listas)
+        with mock.patch.object(repartidor, "JUNTOS", 3), ThreadPoolExecutor(12) as g:
+            self.assertEqual({x[0] for x in g.map(lambda _: self.pedir(), range(12))}, {200})
+        self.assertEqual(maximo[0], 3)
+
+    def test_con_mas_de_mil_archivos_abiertos(self):
+        blando, duro = resource.getrlimit(resource.RLIMIT_NOFILE)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (min(duro, 4096), duro))
+        abiertos = [os.open(os.devnull, os.O_RDONLY) for _ in range(1100)]
+        try:
+            self.prender("a")
+            self.esperar(lambda: self.listas)
+            self.assertEqual(self.pedir()[0], 200)
+        finally:
+            for x in abiertos:
+                os.close(x)
+            resource.setrlimit(resource.RLIMIT_NOFILE, (blando, duro))
+
+    def test_pedidos_raros(self):
+        r = self.prender("a")
+        self.esperar(lambda: self.listas)
+        self.pedidos.clear()
+        for esperado, pedido in ((400, {"camino": "/v1/mod\x7fels"}), (413, {"Content_Length": "1000000000000"}),
+                                 (411, {"Content_Length": "1" * 5000}), (411, {"Content_Length": "\xb2"}), (411, {"Content_Length": "-1"})):
+            cod, texto = self.pedir("", **pedido)
+            self.assertEqual(cod, esperado, pedido)
+            self.assertIn("enjambre: ", json.loads(texto)["error"]["message"])
+        self.assertTrue(r.lista, "la dio por caída")
+        self.assertEqual([p.path for p in self.pedidos if p.path != "/health"], [])
+        self.pedir(X_Conversation_Id="c", X_Otra="o")
+        self.assertEqual([(p.headers["X-Conversation-Id"], p.headers["X-Otra"]) for p in self.pedidos if p.path != "/health"], [(None, "o")])
 
 
 class Memoria(unittest.TestCase):

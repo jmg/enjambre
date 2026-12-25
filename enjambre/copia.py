@@ -99,8 +99,10 @@ def _matar_todos():
 
 def _rsync(pc, args, cortar=None, avisar=None):
     """Con cortes en el medio sigue desde donde iba, también dentro de un archivo grande."""
+    # setpriv: si a enjambre lo matan, que no siga copiando solo.
     # modify-window: que compare la hora con decimales, por si algo cambió dos veces en un segundo.
-    orden = ["rsync", "-a", "-z", "-s", "--modify-window=-1", "--timeout=15", "--partial-dir=.enjambre-parcial",
+    orden = ["setpriv", "--pdeathsig", "TERM",
+             "rsync", "-a", "-z", "-s", "--modify-window=-1", "--timeout=15", "--partial-dir=.enjambre-parcial",
              "-e", shlex.join(ssh(pc)), *args]
     final = {}
 

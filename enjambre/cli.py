@@ -14,7 +14,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import VERSION, base, config, copia, partir, red
+from . import VERSION, base, config, copia, partir, red, reparto
 from .config import Error
 from .ejecutar import Ejecutor, desde_base
 
@@ -27,6 +27,8 @@ AYUDA = """Reparte trabajo entre tus PCs.
   enjambre blender x.blend --cuadros 1-250
   enjambre encolar "cmd"                  lo deja en la cola y vuelve
   enjambre cola | ver N | cancelar N
+  enjambre datos PC:/ruta                 esa carpeta, compartida: se ve en ~/datos
+  enjambre ia MODELO                      un modelo de IA en tus PCs, con chat y API
   enjambre panel                          panel en el navegador
   enjambre pc agregar NOMBRE              suma una PC (por SSH)
 """
@@ -73,8 +75,19 @@ def recursos(a, proy):
         raise Error("«cpus» tiene que ser un número.")
     if cpus < 1:
         raise Error("«cpus» tiene que ser 1 o más.")
+    datos = "escribir" if a.datos_escribir else "leer" if a.datos else p.get("datos", "no").strip()
+    if datos not in ("no", "leer", "escribir"):
+        raise Error("«datos» en %s puede ser leer, escribir o no." % config.ARCHIVO_PROYECTO)
+    if datos != "no":
+        del_disco = config.disco()
+        porque = a.en and reparto.sin_datos({"datos": datos}, config.buscar_pc(a.en))
+        if porque:
+            raise Error("%s %s. El disco está en %s." % (a.en, porque, del_disco.nombre))
+        if datos == "escribir" and not del_disco.activa:
+            raise Error("%s tiene el disco y está en pausa: enjambre pc activar %s" % ((del_disco.nombre,) * 2))
     opciones = {"en": a.en, "traer": traer, "limite": segundos(limite) if limite else None,
-                "preparar": not a.sin_preparar, "reintentos": 0 if a.una_vez else 2,
+                "preparar": not a.sin_preparar, "reintentos": 0 if a.una_vez or datos == "escribir" else 2,
+                "datos": datos if datos != "no" else None,
                 "gpu_memoria": config.megas(gpu) if con_gpu and re.match(r"\d", str(gpu)) else 0}
     return dict(cpus=cpus, memoria=config.megas(a.memoria or p.get("memoria", "2G")), gpu=con_gpu,
                 prioridad=a.prioridad), opciones
@@ -83,6 +96,11 @@ def recursos(a, proy):
 def comando_de(partes):
     if partes and partes[0] == "--":
         partes = partes[1:]
+    else:           # sin comillas, o de una palabra, lo que sigue es del comando. Estas no se pueden perder callado
+        for x in partes[1:]:
+            if x in ("--datos", "--datos-escribir", "--una-vez"):
+                raise Error("%s va antes del comando: %s %s\nSi es una opción del comando, poné -- adelante: -- %s"
+                            % (x, x, shlex.join(p for p in partes if p != x), shlex.join(partes)))
     if not "".join(partes).strip():
         raise Error("Falta el comando.")
     return partes[0] if len(partes) == 1 else shlex.join(partes)
@@ -401,10 +419,50 @@ def c_estado(a):
     return 0
 
 
+def c_datos(a):
+    from . import datos
+    if a.carpeta == "soltar":
+        print(datos.soltar())
+        return 0
+    if a.carpeta:
+        m = re.fullmatch(r"([^:/]+):(/[^\x00-\x1f]*)", a.carpeta)
+        if not m:
+            raise Error("Va la PC y la ruta completa de allá. Ejemplo: enjambre datos notebook:/datos")
+        marque, (pc, libre, total) = datos.compartir(*m.groups(), a.solo_leer)
+        if marque:
+            print("Le dejé una marca a la carpeta, para no confundirla con otra: %s/.enjambre-datos" % m.group(2).rstrip("/"))
+    elif a.solo_leer:
+        raise Error("--solo-leer va con la carpeta. Ejemplo: enjambre datos notebook:/datos --solo-leer")
+    else:
+        pc, libre, total = datos.montar()
+    print("%s de %s está en ~/datos%s. Quedan %.1f de %.1f GB." % (
+        pc.datos, pc.nombre, ", solo para leer" if pc.datos_solo_leer else "", libre / 1e9, total / 1e9))
+    if a.carpeta and os.path.dirname(pc.datos) == "/" and not os.path.lexists(pc.datos):
+        print("Opcional, para que la ruta sea la misma en las dos: sudo ln -s ~/datos %s" % shlex.quote(pc.datos))
+    return 0
+
+
 def c_panel(a):
     from .panel import servir
     servir(a.puerto)
     return 0
+
+
+def c_ia(a):
+    from . import ia
+    i = a.modelo.index("--") if "--" in a.modelo else len(a.modelo)
+    if not i:
+        return ia.listar()
+    despues = armar().parse_args(["ia", *a.modelo[1:i]])        # las opciones van antes o después del modelo
+    if despues.modelo:
+        raise Error("Sobra «%s». Lo que es para llama-server va al final, después de --." % despues.modelo[0])
+    for nombre in ("en", "puerto", "cpus", "memoria"):
+        if getattr(despues, nombre) is not None:
+            setattr(a, nombre, getattr(despues, nombre))
+    if a.cpus is not None and a.cpus < 1:
+        raise Error("«cpus» tiene que ser 1 o más.")
+    return ia.servir(a.modelo[0], [x.strip() for x in (a.en or "").split(",") if x.strip()], _puerto(a.puerto or "8378")[0],
+                     a.cpus or 4, config.megas(a.memoria) if a.memoria else None, a.modelo[i + 1:])
 
 
 def c_pc(a):
@@ -503,6 +561,9 @@ def c_limpiar(a):
             if not pc.local:
                 r = subprocess.run(red.ssh(pc) + [pc.ssh, "rm -rf -- " + shlex.quote(ruta)], stdin=subprocess.DEVNULL)
                 print("%s: %s" % (pc.nombre, "borrada la copia de " + proy.raiz.name if r.returncode == 0 else "no se pudo"))
+    if a.ia:
+        from . import ia
+        ia.limpiar()
     return 0
 
 
@@ -520,6 +581,8 @@ def armar():
         q.add_argument("--limite", metavar="10m", help="la corta si se pasa")
         q.add_argument("--prioridad", type=int, default=0, help="más alto, antes (0)")
         q.add_argument("--una-vez", action="store_true", help="no repetirla en otra PC si se cae la primera")
+        q.add_argument("--datos", action="store_true", help="lee la carpeta compartida: está en $DATOS")
+        q.add_argument("--datos-escribir", action="store_true", help="la modifica: solo en la PC del disco y una vez")
         q.add_argument("--sin-preparar", action="store_true", help="no instalar dependencias")
         q.add_argument("--raiz", help="carpeta que se copia (la del proyecto)")
 
@@ -574,6 +637,18 @@ def armar():
     q = s.add_parser("panel", help="panel en el navegador")
     q.add_argument("--puerto", type=int, default=8377)
     q.set_defaults(f=c_panel)
+    q = s.add_parser("datos", help="una carpeta de otra PC, a la vista en ~/datos")
+    q.add_argument("carpeta", nargs="?", metavar="PC:/ruta | soltar", help="la primera vez, cuál es; o soltarla")
+    q.add_argument("--solo-leer", action="store_true", help="desde acá no se puede modificar")
+    q.set_defaults(f=c_datos)
+    q = s.add_parser("ia", help="un modelo de IA en las PCs; sin modelo, dice cuáles hay")
+    q.add_argument("--en", metavar="PC,PC", help="solo en esas PCs")
+    q.add_argument("--puerto", metavar="8378", help="el de acá")
+    q.add_argument("--cpus", type=int, help="hilos que usa en cada PC (4)")
+    q.add_argument("--memoria", metavar="8G", help="lo que ocupa el modelo andando, si el cálculo no acierta")
+    q.add_argument("modelo", nargs=argparse.REMAINDER,
+                   help="un .gguf, PC:/ruta/x.gguf o el nombre de uno de Ollama; después de --, opciones de llama-server")
+    q.set_defaults(f=c_ia)
     q = s.add_parser("pc", help="las PCs")
     q.add_argument("accion", choices=["lista", "agregar", "probar", "pausar", "activar", "quitar"])
     q.add_argument("nombre", nargs="?")
@@ -583,6 +658,7 @@ def armar():
     q = s.add_parser("limpiar", help="borra tareas viejas y, con --copias, este proyecto de las otras PCs")
     q.add_argument("--dias", type=int, default=30)
     q.add_argument("--copias", action="store_true")
+    q.add_argument("--ia", action="store_true", help="de las otras PCs, el programa y los modelos que copió «enjambre ia»")
     q.add_argument("--raiz")
     q.set_defaults(f=c_limpiar)
     q = s.add_parser("_manejar")

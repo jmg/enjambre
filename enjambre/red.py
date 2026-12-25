@@ -39,7 +39,8 @@ class Rechazo(Perdida):
 
 
 class SinLugar(Perdida):
-    """La PC contesta, pero no puede con esta tarea: sin disco, sin rsync o no pudo instalar."""
+    """La PC contesta, pero no puede con esta tarea: sin disco, sin rsync, no pudo instalar o no ve
+    la carpeta compartida."""
 
 
 def ssh(pc, tunel=False, espera=6):
@@ -69,6 +70,7 @@ def revisada(m):
     return {**{k: str(m[k]) for k in ("host", "python", "arranque")},
             **{k: n(m[k]) for k in ("cpus", "uso", "carga", "memoria", "disponible", "disco_libre")},
             "gpus": [{"nombre": str(g["nombre"]), **{k: n(g[k]) for k in ("memoria", "libre", "uso")}} for g in m["gpus"]],
+            "placa_muda": bool(m["placa_muda"]),
             "activos": [{"uid": str(a["uid"]), "gpu": bool(a["gpu"]), **{k: n(a[k]) for k in ("cpus", "memoria", "usada")}}
                         for a in m["activos"]]}
 

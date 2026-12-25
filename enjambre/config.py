@@ -12,7 +12,8 @@ DIR_CONFIG = Path(os.environ.get("ENJAMBRE_CONFIG", "~/.config/enjambre")).expan
 DIR_DATOS = Path(os.environ.get("ENJAMBRE_DATOS", "~/.local/share/enjambre")).expanduser()
 ARCHIVO = DIR_CONFIG / "config.ini"
 ARCHIVO_PROYECTO = ".enjambre.ini"
-OPCIONES = ("preparar", "incluir", "excluir", "cpus", "memoria", "gpu", "traer", "limite")
+MONTAJES = "/proc/self/mounts"
+OPCIONES = ("preparar", "incluir", "excluir", "cpus", "memoria", "gpu", "traer", "limite", "datos")
 MARCAS = ("package.json", "requirements.txt", "pyproject.toml", "composer.json", "go.mod",
           "Cargo.toml", "Makefile", "project.godot", "docker-compose.yml", "setup.py")
 
@@ -47,6 +48,9 @@ class PC:
     antes: str = ""
     activa: bool = True
     tolerancia: int = 90       # s que se espera a que vuelva la conexión
+    datos: str = ""            # la carpeta compartida: en la PC del disco, su ruta; en esta, ~/datos si está montada
+    datos_id: str = ""         # la marca que tiene que tener. Solo en la PC del disco
+    datos_solo_leer: bool = False
 
     @property
     def corte(self):
@@ -113,12 +117,58 @@ def pcs(todas=False):
                         shlex.split(s.get("opciones_ssh", "")), s.getint("max_cpus", 0),
                         s.getint("dejar_cpus", 0), megas(s.get("dejar_memoria", "1G")),
                         s.getfloat("preferencia", 0), s.get("antes", ""), s.getboolean("activa", True),
-                        max(10, s.getint("tolerancia", 90)))
+                        max(10, s.getint("tolerancia", 90)), s.get("datos", "") if s.get("datos_id") else "",
+                        s.get("datos_id", ""), s.getboolean("datos_solo_leer", False))
             except ValueError as e:
                 raise Error("%s, [%s]: %s" % (ARCHIVO, seccion, e))
-            if pc.activa or todas:
-                lista.append(pc)
-    return lista
+            lista.append(pc)
+    del_disco = next((p for p in lista if p.datos), None)
+    for pc in lista:
+        if pc.local:
+            pc.datos, pc.datos_id = str(carpeta_datos()) if del_disco and es_de(del_disco, montaje()) else "", ""
+    return [p for p in lista if p.activa or todas]
+
+
+def carpeta_datos():
+    return Path.home().resolve() / "datos"
+
+
+def montaje():
+    """(origen, tipo, opciones) de lo montado en ~/datos, o None. Mirar la carpeta puede colgarse; esto no."""
+    hay, punto = None, str(carpeta_datos())
+    with open(MONTAJES, encoding="utf-8", errors="surrogateescape") as f:
+        for linea in f:
+            c = [re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), x) for x in linea.split(" ")]
+            if c[1] == punto:
+                hay = c[0], c[2], c[3].split(",")
+    return hay
+
+
+def origen(pc):
+    """La carpeta de esa PC, para sshfs. Con «/.» anda también si allá es un enlace a otra."""
+    return "%s:%s" % (pc.ssh, os.path.join(pc.datos, "."))
+
+
+def es_de(pc, hay):
+    """¿Lo montado es la carpeta de esa PC, y como se pidió?"""
+    return bool(hay) and hay[:2] == (origen(pc), "fuse.sshfs") and ("ro" in hay[2]) == pc.datos_solo_leer
+
+
+def disco():
+    """La PC que tiene la carpeta compartida."""
+    for pc in pcs(todas=True):
+        if pc.datos_id:
+            return pc
+    raise Error("Todavía no hay una carpeta compartida. La primera vez: enjambre datos PC:/ruta")
+
+
+def poner_datos(nombre, ruta, marca, solo_leer):
+    c = _leer()
+    for seccion in c.sections():
+        for x in ("datos", "datos_id", "datos_solo_leer"):
+            c.remove_option(seccion, x)
+    c["pc " + nombre].update(datos=ruta, datos_id=marca, datos_solo_leer="yes" if solo_leer else "no")
+    guardar(c)
 
 
 def buscar_pc(nombre):

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prueba de punta a punta con 5 PCs simuladas (contenedores con SSH de verdad),
+"""Prueba de punta a punta con 8 PCs simuladas (contenedores con SSH de verdad),
 conectadas por un Wi-Fi simulado: demoras, señal que se va y conexiones que se cortan.
 
 Usa la red común de Docker, sin crear ninguna. Uso: python3 tests/simular.py [filtro]
@@ -7,6 +7,9 @@ Usa la red común de Docker, sin crear ninguna. Uso: python3 tests/simular.py [f
 import asyncio
 import fcntl
 import hashlib
+import http.client
+import io
+import json
 import os
 import random
 import re
@@ -15,6 +18,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import termios
 import threading
@@ -22,6 +26,7 @@ import time
 import traceback
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 
 RAIZ = Path(__file__).resolve().parents[1]
@@ -29,7 +34,10 @@ TMP = Path(tempfile.mkdtemp(prefix="enjambre-sim-"))
 MARCA = "enjsim%d" % os.getpid()
 HILOS = os.cpu_count() or 4
 
-PCS = "abcde"        # la e casi no tiene disco
+PCS = "abcdefgh"     # la e casi no tiene disco; f y g son para la IA, y la h solo para t_datos_tarea
+# El nombre sale del Dockerfile: si cambia, se arma otra imagen sola.
+IMAGEN = "enjambre-pc:" + hashlib.sha256((RAIZ / "tests/Dockerfile").read_bytes()).hexdigest()[:12]
+JEFE = threading.Lock()
 IPS = {}
 LAZO = asyncio.new_event_loop()
 DISCO_E = threading.Lock()
@@ -123,8 +131,8 @@ def configurar(archivo, redes):
 
 
 def levantar():
-    if not sh("docker", "images", "-q", "enjambre-pc"):
-        sh("docker", "build", "-q", "--network", "host", "-t", "enjambre-pc", str(RAIZ / "tests"))
+    if not sh("docker", "images", "-q", IMAGEN):
+        sh("docker", "build", "-q", "--network", "host", "-t", IMAGEN, str(RAIZ / "tests"))
     sh("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(TMP / "clave"))
 
     def una(i_pc):
@@ -133,12 +141,12 @@ def levantar():
         nucleos = ",".join(str((i * 3 + j) % HILOS) for j in range(min(4, HILOS)))
         poco = ["--tmpfs", "/home/dev:size=48m,uid=1001,gid=1001,mode=755"] if pc == "e" else []
         sh("docker", "run", "-d", "--rm", "--name", nombre, "--hostname", "sim-" + pc, "--cpuset-cpus", nucleos,
-           "--memory", "3g", "--memory-swap", "3g", "--init", *poco, "enjambre-pc")
+           "--memory", "3g", "--memory-swap", "3g", "--init", *poco, IMAGEN)
         subprocess.run(["docker", "exec", "-i", "-u", "dev", nombre, "bash", "-c",
                         "mkdir -p ~/.ssh; cat > ~/.ssh/authorized_keys"],
                        input=(TMP / "clave.pub").read_bytes(), check=True)
         return sh("docker", "inspect", "-f", "{{.NetworkSettings.Networks.bridge.IPAddress}}", nombre)
-    with ThreadPoolExecutor(5) as g:
+    with ThreadPoolExecutor(len(PCS)) as g:
         for pc, ip in zip(PCS, g.map(una, enumerate(PCS))):
             IPS[pc] = ip
     threading.Thread(target=LAZO.run_forever, daemon=True).start()
@@ -172,7 +180,11 @@ class Caso:
             configurar(self.dir / "ssh", redes)
         elif ssh_extra:
             (self.dir / "ssh").write_text(ssh_extra + (TMP / "ssh").read_text())
+        self.programa = RAIZ / "bin/enjambre"
         self.env = {**os.environ, "ENJAMBRE_CONFIG": str(cfg), "ENJAMBRE_DATOS": str(self.dir / "datos")}
+        if local:                                   # que no use el ~/.enjambre de quien prueba
+            (self.dir / "casa").mkdir()
+            self.env["HOME"] = str(self.dir / "casa")
         for ruta, texto in (archivos or {}).items():
             self.escribir(ruta, texto)
 
@@ -182,7 +194,7 @@ class Caso:
         f.write_text(texto)
 
     def abrir(self, *args):
-        return subprocess.Popen([str(RAIZ / "bin/enjambre"), *args], cwd=self.p, env=self.env,
+        return subprocess.Popen([str(self.programa), *args], cwd=self.p, env=self.env,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
     def __call__(self, *args, limite=100):
@@ -193,6 +205,47 @@ class Caso:
             p.kill()
             raise AssertionError("se colgó: %s\n%s" % (args, p.communicate()))
         return p.returncode, o.decode("utf-8", "replace"), e.decode("utf-8", "replace")
+
+
+class CasoDatos(Caso):
+    """enjambre corre en la PC principal, un contenedor que puede montar, y la carpeta está en la primera de `pcs`.
+    El montaje se ve solo ahí adentro: desde acá, self.abajo es lo que quedó en el disco de la principal."""
+
+    def __init__(self, nombre, pcs="a", **k):
+        super().__init__("datos-" + nombre, pcs=pcs, local=True, **k)
+        with open(self.dir / "cfg/config.ini", "a") as f:
+            f.write("preferencia = 50\n")       # la de esta PC: que ir a la del disco no sea casualidad
+        self.abajo, self.disco = self.dir / "casa/datos", "/home/dev/disco-" + nombre
+        self.env = {x: self.env[x] for x in ("ENJAMBRE_CONFIG", "ENJAMBRE_DATOS", "HOME")}
+        en_pc(pcs[0], "mkdir -p %s; echo hola > %s/saludo" % (self.disco, self.disco))
+        self.carpeta = "sim-%s:%s" % (pcs[0], self.disco)
+        with JEFE:
+            if not sh("docker", "ps", "-q", "-f", "name=%s-jefe" % MARCA):
+                sh("docker", "run", "-d", "--rm", "--name", MARCA + "-jefe", "--network", "host", "--device", "/dev/fuse",
+                   "--cap-add", "SYS_ADMIN", "--security-opt", "apparmor=unconfined", "--init", "-v", "%s:%s:ro" % (RAIZ, RAIZ),
+                   "-v", "%s:%s" % (TMP, TMP), IMAGEN, "sleep", "infinity")
+                sh("docker", "exec", MARCA + "-jefe", "bash", "-c", "getent passwd {0} || useradd -u {0} jefe".format(os.getuid()))
+
+    def lanzar(self, *orden):
+        variables = [x for par in self.env.items() for x in ("-e", "%s=%s" % par)]
+        return subprocess.Popen(["docker", "exec", "-u", str(os.getuid()), "-w", str(self.p), *variables, MARCA + "-jefe", *orden],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def abrir(self, *args):
+        return self.lanzar(str(RAIZ / "bin/enjambre"), *args)
+
+    def aca(self, orden, limite=60):
+        """La salida y los errores de algo corrido en la principal."""
+        o, e = self.lanzar("bash", "-c", orden).communicate(timeout=limite)
+        return (o + e).decode("utf-8", "replace")
+
+    def compartir(self, *opciones):
+        cod, o, e = self("datos", self.carpeta, *opciones)
+        assert cod == 0 and "está en ~/datos" in o, (cod, o, e)
+
+    def matar(self, que):
+        """sshfs, o el ssh que usa: como un corte largo que ya volvió."""
+        self.aca("pkill -9 -f '%s'" % {"sshfs": "^sshfs.*%s" % self.abajo, "ssh": "^ssh .*%s/ssh .*sftp" % self.dir}[que])
 
 
 def llena_el_disco(caso):
@@ -776,11 +829,12 @@ def t_raro_solo_esta_pc():
     cod, o, e = c("tests", "--cpus", "1", "--partes", "2", "--traer", "cob")
     igual(cod, 0, o + e)
     igual(len(list(c.p.glob("enjambre-resultados/*/parte-2/cob/*"))) > 0, True, o)
-    p = c.abrir("correr", "--cpus", "1", "sleep 6543")
-    hasta(lambda: subprocess.run(["pgrep", "-f", "^sleep 6543"], stdout=subprocess.DEVNULL).returncode == 0, que="arrancar")
+    dormir = "sleep 6543.%d" % os.getpid()      # en esta PC puede haber otra prueba corriendo
+    p = c.abrir("correr", "--cpus", "1", dormir)
+    hasta(lambda: subprocess.run(["pgrep", "-f", "^" + dormir], stdout=subprocess.DEVNULL).returncode == 0, que="arrancar")
     p.kill()
     p.communicate()
-    hasta(lambda: subprocess.run(["pgrep", "-f", "^sleep 6543"], stdout=subprocess.DEVNULL).returncode, 15, "que muera")
+    hasta(lambda: subprocess.run(["pgrep", "-f", "^" + dormir], stdout=subprocess.DEVNULL).returncode, 15, "que muera")
 
 
 def t_raro_una_sola_pc_vuelve_tarde():
@@ -892,6 +946,767 @@ def t_seguro_pc_que_contesta_mal():
         assert "sim-b" in o, (malo[:30], cod, o, e)
         cod, o, e = sin_traza(c, "correr", "--cpus", "1", "--memoria", "50M", "hostname")
         igual((cod, o), (0, "sim-b\n"), e)
+
+
+LLAMA_FALSO = r'''#!/usr/bin/env python3
+"""Un llama-server de mentira: tarda en estar listo, y contesta de a tramos diciendo en qué PC corre."""
+import json, os, select, socket, socketserver, sys, time
+from http.server import BaseHTTPRequestHandler
+
+def dato(nombre):
+    return sys.argv[sys.argv.index(nombre) + 1]
+
+NACE, PC, NOTAS = time.time(), socket.gethostname(), os.path.expanduser("~/ia-" + dato("--alias"))
+assert open(dato("-m"), "rb").read(4) == b"GGUF"
+assert "," not in dato("--host")        # el de verdad lo corta ahí
+
+def anotar(que):
+    with open(NOTAS, "a") as f:
+        f.write("%s %d\n" % (que, os.getpid()))
+
+class Pedido(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def dar(self, codigo, d):
+        d = json.dumps(d).encode()
+        self.send_response(codigo)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Content-Length", str(len(d)))
+        self.end_headers()
+        self.wfile.write(d)
+
+    def do_GET(self):
+        if self.path == "/health":
+            return self.dar(200 if time.time() - NACE > 1.5 and "nunca" not in NOTAS else 503, {})
+        self.dar(200, {"total_slots": 2, "pc": PC})
+
+    def do_POST(self):
+        d = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/completion":
+            return self.dar(200, {"timings": {"predicted_per_second": 50}})
+        anotar("pedido")
+        fin = time.time() + d.get("piensa", 0)
+        while time.time() < fin:
+            time.sleep(.1)
+            if self.headers["X-Conversation-Id"]:       # el de verdad sigue, para que el chat la retome
+                continue
+            if select.select([self.connection], [], [], 0)[0] and not self.connection.recv(1, socket.MSG_PEEK):
+                return anotar("se-fue")
+        if not d.get("stream"):
+            return self.dar(200, {"pc": PC, "pid": os.getpid()})
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        for i in list(range(d["stream"])) + ["[DONE]"]:
+            x = b"data: %s %s\n\n" % (str(i).encode(), PC.encode())
+            self.wfile.write(b"%x\r\n%s\r\n" % (len(x), x))
+            time.sleep(.1)
+        self.wfile.write(b"0\r\n\r\n")
+
+    def log_message(self, *_):
+        pass
+
+class Servidor(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads, request_queue_size = True, 512
+
+anotar("arranca")
+Servidor(dato("--host"), Pedido).serve_forever()
+'''
+TURNO_IA = threading.Semaphore(4)       # cada caso ocupa un hilo de los 4 de f y de g
+
+
+def empaquetar_llama():
+    """El programa falso viaja como el de verdad: bajado, con su suma, en un .tar.gz."""
+    with tarfile.open(TMP / "llama.tar.gz", "w:gz") as t:
+        ficha = tarfile.TarInfo("llama-b13368/llama-server")
+        ficha.size, ficha.mode = len(LLAMA_FALSO.encode()), 0o755
+        t.addfile(ficha, io.BytesIO(LLAMA_FALSO.encode()))
+    (TMP / "enjambre-ia").write_text(
+        "#!/usr/bin/env python3\nimport os, sys\nsys.dont_write_bytecode = True\nsys.path.insert(0, %r)\n"
+        "from enjambre import cli, ia\nia.URL = os.environ.get('LLAMA', 'file://%s')\nia.SUMA = %r\nia.ARRANCA = 8\nsys.exit(cli.main())\n"
+        % (str(RAIZ), TMP / "llama.tar.gz", hashlib.sha256((TMP / "llama.tar.gz").read_bytes()).hexdigest()))
+    (TMP / "enjambre-ia").chmod(0o755)
+
+
+class CasoIA(Caso):
+    """Con HOME propio: lo de esta PC también es simulado. Y con los 1024 archivos de cualquier terminal."""
+
+    def __init__(self, nombre, **k):
+        super().__init__("ia-" + nombre, **{"pcs": "fg", **k})
+        self.programa, self.prendido, self.nombre = TMP / "enjambre-ia", None, nombre
+        self.casa = self.dir / "casa, ñ"
+        self.env["HOME"] = str(self.casa)
+        self.casa.mkdir()
+        self.modelo = self.dir / (nombre + ".gguf")
+        self.modelo.write_bytes(b"GGUF" + os.urandom(3000))
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.puerto = s.getsockname()[1]
+
+    def prender(self, *args, listas=None):
+        with open(self.dir / "dicho", "wb") as f:
+            self.prendido = subprocess.Popen(["bash", "-c", 'ulimit -Sn 1024; exec "$@"', "x", str(self.programa), "ia",
+                                              *(args or [str(self.modelo)]), "--puerto", str(self.puerto),
+                                              "--cpus", "1", "--memoria", "100M"], cwd=self.p, env=self.env,
+                                             stdin=subprocess.DEVNULL, stdout=f, stderr=f)
+        for pc in listas or []:
+            hasta(lambda: "%s: listo" % pc in self.dicho() or self.prendido.poll() is not None, que="prender %s: " % pc)
+            assert "%s: listo" % pc in self.dicho(), self.dicho()
+
+    def dicho(self):
+        return (self.dir / "dicho").read_text()
+
+    def pedir(self, dato=None, camino="/v1/chat/completions", **cabeceras):
+        """(código, texto, respuesta)"""
+        h = http.client.HTTPConnection("127.0.0.1", self.puerto, timeout=60)
+        h.request("GET" if dato is None else "POST", camino, None if dato is None else json.dumps(dato), cabeceras)
+        r = h.getresponse()
+        return r.status, r.read().decode(), r
+
+    def notas(self, pc, que=""):
+        return [x for x in en_pc(pc, "cat ~/ia-" + self.nombre).splitlines() if x.startswith(que)]
+
+    def quedan(self):
+        """Procesos de este caso, allá y acá."""
+        return [en_pc(pc, "pgrep -af 'llama-server.*%s'" % self.nombre) for pc in "fg"] + [
+            subprocess.run(["pgrep", "-af", str(self.dir)], stdout=subprocess.PIPE, text=True).stdout]
+
+
+@contextmanager
+def ia(nombre, **k):
+    with TURNO_IA:
+        c = CasoIA(nombre, **k)
+        try:
+            yield c
+        except AssertionError as e:
+            raise AssertionError("%s\n%s" % (e, c.dicho() if c.prendido else ""))
+        finally:
+            if c.prendido and c.prendido.poll() is None:
+                c.prendido.send_signal(signal.SIGINT)
+                try:
+                    c.prendido.wait(20)
+                except subprocess.TimeoutExpired:
+                    c.prendido.kill()
+
+
+def charla(texto, **mas):
+    return {"messages": [{"role": "user", "content": texto}], **mas}
+
+
+def t_ia_reparte():
+    with ia("reparte") as c:
+        c.prender(listas=["sim-f", "sim-g"])
+        assert "http://localhost:%d/v1" % c.puerto in c.dicho()
+        with ThreadPoolExecutor(6) as g:
+            todas = list(g.map(lambda i: c.pedir(charla("n%d" % i, piensa=1)), range(6)))
+        igual([x[0] for x in todas], [200] * 6)
+        igual(sorted(json.loads(x[1])["pc"] for x in todas), ["sim-f"] * 3 + ["sim-g"] * 3)
+        igual(len({c.pedir(charla("la misma"))[2].getheader("X-Enjambre-PC") for _ in range(4)}), 1, "cambió de PC a mitad de una charla")
+        cod, texto, r = c.pedir(charla("de a tramos", stream=5))
+        igual((cod, texto.count("data: "), "[DONE]" in texto), (200, 6, True), texto)
+        cola = c("cola")[1]
+        assert cola.count("ia reparte") == 2 and "corriendo" in cola, cola
+        igual(en_pc("f", "cat /proc/net/tcp /proc/net/tcp6 | awk '$4 == \"0A\" {print $2}' | sed 's/.*://' | sort -u"), "0016", "abrió un puerto")
+        igual(en_pc("f", "stat -c %a ~/.enjambre/ia/*.sock | sort -u"), "700")
+        assert "copio el modelo" in c.dicho()
+        c.prendido.send_signal(signal.SIGINT)
+        igual(c.prendido.wait(20), 0)
+        c.prender(listas=["sim-f", "sim-g"])
+        assert "copi" not in c.dicho(), "copió el modelo de nuevo"
+
+
+def t_ia_de_a_tramos_y_cliente_que_se_va():
+    with ia("tramos") as c:
+        c.prender(listas=["sim-f", "sim-g"])
+        h = http.client.HTTPConnection("127.0.0.1", c.puerto, timeout=60)
+        h.request("POST", "/v1/chat/completions", json.dumps(charla("x", stream=20)))
+        r = h.getresponse()
+        primero = r.read1()
+        assert b"data: 0" in primero and b"[DONE]" not in primero, primero
+        igual((primero + r.read()).count(b"data: "), 21)
+        h.request("POST", "/v1/chat/completions", json.dumps(charla("y", piensa=30)), {"X-Conversation-Id": "la-del-chat"})
+        hasta(lambda: len(c.notas("f", "pedido") + c.notas("g", "pedido")) == 2, que="que llegue")
+        h.close()
+        hasta(lambda: c.notas("f", "se-fue") + c.notas("g", "se-fue"), 10, "que allá se enteren de que no hay nadie")
+
+
+MIL = """import http.client, json, resource, sys
+from concurrent.futures import ThreadPoolExecutor
+resource.setrlimit(resource.RLIMIT_NOFILE, (resource.getrlimit(resource.RLIMIT_NOFILE)[1],) * 2)
+def pedir(i):
+    h = http.client.HTTPConnection("127.0.0.1", int(sys.argv[1]), timeout=300)
+    h.request("POST", "/v1/chat/completions", json.dumps({"messages": [{"role": "user", "content": "n%d" % i}], "piensa": 1}))
+    r = h.getresponse()
+    return "%d %s" % (r.status, "" if r.status == 200 else r.read())
+with ThreadPoolExecutor(1000) as g:
+    print(*sorted(set(g.map(pedir, range(1000)))))"""
+
+
+def t_ia_mil_a_la_vez():
+    """Más que los archivos que puede abrir una terminal, y que el sshd de la otra PC."""
+    with ia("mil", pcs="f") as c:
+        c.prender(listas=["sim-f"])
+        igual(sh(sys.executable, "-c", MIL, str(c.puerto)), "200")
+        igual((c.dicho().count("listo"), len(c.notas("f", "pedido"))), (1, 1000))
+
+
+def t_ia_corte_antes_de_contestar():
+    redes = {pc: Wifi(pc) for pc in "fg"}
+    with ia("antes", redes=redes) as c:
+        c.prender(listas=["sim-f", "sim-g"])
+        with ThreadPoolExecutor(1) as g:
+            r = g.submit(c.pedir, charla("x", piensa=6))
+            tocada = hasta(lambda: [pc for pc in "fg" if c.notas(pc, "pedido")], que="que llegue")[0]
+            redes[tocada].cortar()
+            cod, texto, _ = r.result()
+        igual((cod, json.loads(texto)["pc"]), (200, "sim-g" if tocada == "f" else "sim-f"))
+
+
+def t_ia_corte_a_mitad():
+    """Lo peor sería una respuesta incompleta que parezca entera."""
+    red = Wifi("f")
+    with ia("mitad", pcs="f", redes={"f": red}) as c:
+        c.prender(listas=["sim-f"])
+        h = http.client.HTTPConnection("127.0.0.1", c.puerto, timeout=60)
+        h.request("POST", "/v1/chat/completions", json.dumps(charla("x", stream=300)))
+        r, texto = h.getresponse(), b""
+        while b"data: 5" not in texto:
+            texto += r.read1()
+        red.cortar()
+        try:
+            while True:
+                tramo = r.read1()
+                assert tramo, "terminó como si estuviera entera"
+                texto += tramo
+        except http.client.IncompleteRead:
+            pass
+        assert b"[DONE]" not in texto and b'"error"' in texto and "Se perdió sim-f" in json.loads(
+            texto.rsplit(b"data: ", 1)[1])["error"]["message"], texto[-300:]
+
+
+def t_ia_vuelve_sin_recargar():
+    red = Wifi("f")
+    with ia("vuelve", pcs="f", redes={"f": red}) as c:
+        c.prender(listas=["sim-f"])
+        antes = json.loads(c.pedir(charla("x"))[1])["pid"]
+        red.cortar()
+        with ThreadPoolExecutor(1) as g:
+            r = g.submit(c.pedir, charla("durante el corte"))
+            time.sleep(5)
+            assert not r.done(), r.result()
+            red.volver()
+            cod, texto, _ = r.result()
+        igual((cod, json.loads(texto)["pid"], len(c.notas("f", "arranca"))), (200, antes, 1))
+
+
+def t_ia_corte_largo():
+    """Más que la tolerancia: allá se apaga solo, y cuando la PC aparece se vuelve a prender."""
+    red = Wifi("f")
+    with ia("largo", pcs="f", redes={"f": red}, tolerancia=10) as c:
+        c.prender(listas=["sim-f"])
+        red.mudo = True
+        hasta(lambda: not en_pc("f", "pgrep -f 'llama-server.*largo'"), 30, "que se apague solo")
+        hasta(lambda: "se perdió sim-f" in c.dicho(), 40, "que la dé por perdida")
+        red.volver()
+        hasta(lambda: c.dicho().count("sim-f: listo") == 2, 90, "que se vuelva a prender")
+        igual((c.pedir(charla("x"))[0], len(c.notas("f", "arranca")), c.dicho().count("copio")), (200, 2, 1))
+
+
+def t_ia_ninguna_lista():
+    with ia("nunca", pcs="f", tolerancia=10) as c:
+        c.prender()
+        hasta(lambda: c.notas("f", "arranca"), que="arrancar")
+        cod, texto, _ = c.pedir(charla("x"))
+        assert cod == 503 and "Ninguna PC" in json.loads(texto)["error"]["message"], (cod, texto)
+
+
+def t_ia_no_queda_nada_prendido():
+    with ia("queda", tolerancia=12) as c:
+        c.prender(listas=["sim-f", "sim-g"])
+        c.prendido.send_signal(signal.SIGINT)
+        igual(c.prendido.wait(20), 0)
+        igual(c.quedan(), ["", "", ""], "con Ctrl-C")
+        c.prender(listas=["sim-f", "sim-g"])
+        assert all(c.quedan()), c.quedan()
+        c.prendido.kill()
+        hasta(lambda: not any(c.quedan()), 30, "que se apague todo con kill -9")
+
+
+def t_ia_matan_copiando():
+    with ia("copiando", pcs="f", redes={"f": Wifi("f", mbs=1)}) as c:
+        c.modelo.write_bytes(b"GGUF" + os.urandom(40 << 20))
+        c.prender()
+        hasta(lambda: "copio el modelo" in c.dicho() and "rsync" in c.quedan()[2], que="que empiece a copiar")
+        c.prendido.kill()
+        hasta(lambda: "rsync" not in c.quedan()[2], 5, "que deje de copiar")
+
+
+def t_ia_cancelada_desde_otra_terminal():
+    with ia("cancelada") as c:
+        c.prender(listas=["sim-f", "sim-g"])
+        c("cancelar", "1")
+        hasta(lambda: "la cancelaste con «enjambre cancelar 1»" in c.dicho(), 20, "que lo diga")
+        igual(c.pedir(charla("x"))[0], 200)
+        c("cancelar", "2")
+        igual(c.prendido.wait(30), 0)
+        assert "no quedó ninguna PC" in c.dicho(), c.dicho()
+
+
+def t_ia_sin_tunel():
+    """Entrar a la PC se puede, pero su sshd no deja pasar el túnel."""
+    clave = TMP / "sin-tunel"
+    sh("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(clave))
+    en_pc("f", "echo 'no-port-forwarding %s' >> ~/.ssh/authorized_keys" % (TMP / "sin-tunel.pub").read_text().strip())
+    with ia("prohibido", pcs="f", ssh_extra="Host sim-f\n IdentityFile %s\n" % clave) as c:
+        c.prender()
+        hasta(lambda: "AllowStreamLocalForwarding" in c.dicho(), 60, "que lo explique")
+        time.sleep(3)
+        igual(c.dicho().count("sshd_config"), 1)
+
+
+def t_ia_una_placa_para_dos():
+    with ia("placa", pcs="", local=True) as c, ia("segundo", pcs="", local=True) as otro:
+        otro.env = c.env
+        (c.dir / "nvidia-smi").write_text("#!/bin/sh\n[ ! -e '%s/lenta' ] || sleep 6\necho 'Placa, 24000, 23000, 0'\n" % c.dir)
+        (c.dir / "nvidia-smi").chmod(0o755)
+        vulkan = c.dir / "libvulkan.so.1"
+        vulkan.write_text("no es una biblioteca")
+        c.env.update(PATH="%s:%s" % (c.dir, c.env["PATH"]), LD_LIBRARY_PATH=str(c.dir))
+        c.prender(listas=["aca"])
+        assert "aca: va sin la placa" in c.dicho() and "libvulkan1" in c.dicho(), c.dicho()
+        otro.prender(listas=["aca"])            # ninguno usa la placa: entran los dos
+        for x in (c, otro):
+            x.prendido.send_signal(signal.SIGINT)
+            x.prendido.wait(20)
+        shutil.copy(re.search(r"=> (\S*/libz\S+)", sh("ldd", shutil.which("ssh"))).group(1), vulkan)      # una cualquiera
+        c.prender(listas=["aca"])
+        assert "sin la placa" not in c.dicho(), c.dicho()
+        otro.prender()
+        hasta(lambda: "aca: la placa la está usando la tarea 3 (ia placa)" in otro.dicho(), 30, "que diga quién la usa")
+        (c.dir / "lenta").touch()
+        hasta(lambda: "nvidia-smi" in otro.dicho() or otro.prendido.poll() is not None, 60, "que nvidia-smi no conteste")
+        (c.dir / "lenta").unlink()
+        c.prendido.send_signal(signal.SIGINT)
+        hasta(lambda: "aca: listo" in otro.dicho() or otro.prendido.poll() is not None, 60, "que le toque")
+        igual(otro.pedir(charla("x"))[0], 200, otro.dicho())
+
+
+def t_ia_en_esta_pc():
+    with ia("aca", pcs="", local=True) as c:
+        c.prender(listas=["aca"])
+        igual(c.pedir(charla("x"))[2].getheader("X-Enjambre-PC"), "aca")
+        c.prendido.kill()
+        hasta(lambda: not c.quedan()[2], 20, "que se apague")
+
+
+AJENO = """import socket, sys, time
+# Manda el pedido y cierra: figura como de root.
+for _ in range(10):
+    s = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
+    s.sendall(b"POST /v1/chat/completions HTTP/1.1\\r\\nHost: localhost\\r\\nContent-Length: 15\\r\\n\\r\\n{\\"messages\\": 0}"); s.close()
+def pedir(puerto, desde=0):
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", desde))
+    s.connect(("127.0.0.1", puerto))
+    s.sendall(b"GET /v1/models HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n")
+    return s, s.recv(1000).split()[1].decode()
+print(pedir(int(sys.argv[1]))[1])
+# Una conexión recién cerrada desde el mismo puerto figura como de root.
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", 0)); s.connect(("127.0.0.1", int(sys.argv[2])))
+desde = s.getsockname()[1]; s.shutdown(socket.SHUT_WR); s.recv(1); s.close(); time.sleep(.2)
+print(pedir(int(sys.argv[1]), desde)[1])"""
+
+
+def t_ia_quien_entra():
+    with ia("entra", pcs="f") as c:
+        c.prender(listas=["sim-f"])
+        aca = "localhost:%d" % c.puerto
+        for cabeceras, espera in (({}, 200), ({"Origin": "http://" + aca}, 200), ({"Origin": "https://pagina.example"}, 403),
+                                  ({"Origin": "null"}, 403), ({"Host": "pagina.example"}, 403), ({"Host": aca}, 200)):
+            for dato in (None, charla("x")):
+                cod, texto, r = c.pedir(dato, **cabeceras)
+                igual(cod, espera, "%s %s" % (cabeceras, texto))
+                igual([k for k in r.headers if k.lower().startswith("access-control")], [])
+        igual(len(c.notas("f", "pedido")), 3, "llegó algo de una página ajena")
+
+        with socket.socket() as otro:
+            otro.bind(("127.0.0.1", 0))
+            otro.listen()
+            threading.Thread(target=lambda: [x.recv(1) or x.close() for x in iter(lambda: otro.accept()[0], None)], daemon=True).start()
+            o = sh("docker", "run", "--rm", "--name", MARCA + "-ajeno", "--network", "host", "-u", "54321", IMAGEN,
+                   "python3", "-c", AJENO, str(c.puerto), str(otro.getsockname()[1]))
+        igual(o.split(), ["403", "403"], "entró otro usuario")
+        time.sleep(1)
+        igual(len(c.notas("f", "pedido")), 3, "le llegó lo de otro usuario")
+
+
+def t_ia_modelo_que_ya_esta_alla():
+    """Y un LocalForward de ~/.ssh/config que no se puede abrir no molesta."""
+    ocupado = socket.create_server(("127.0.0.1", 0))
+    with ocupado, ia("alla", ssh_extra="Host sim-f\n LocalForward 127.0.0.1:%d localhost:80\n" % ocupado.getsockname()[1]) as c:
+        c.modelo.unlink()
+        en_pc("f", "head -c 5000 /dev/urandom | cat <(printf GGUF) - > ~/alla.gguf")
+        c.prender("sim-f:~/alla.gguf", listas=["sim-f"])
+        igual({c.pedir(charla("n%d" % i))[2].getheader("X-Enjambre-PC") for i in range(3)}, {"sim-f"})
+        assert "sim-g" not in c.dicho() and "copi" not in c.dicho(), c.dicho()
+        igual(en_pc("f", "find ~/.enjambre/ia -name 'alla*'"), "")
+
+
+def t_ia_modelo_de_ollama():
+    with ia("de-ollama") as c:
+        c.modelo.unlink()
+        en_pc("g", """cd ~ && mkdir -p .ollama/models/blobs .ollama/models/manifests/registry.ollama.ai/library/de-ollama
+            head -c 5000 /dev/urandom | cat <(printf GGUF) - > .ollama/models/blobs/sha256-abc
+            echo '{"layers": [{"mediaType": "application/vnd.ollama.image.license", "digest": "sha256:no"},
+              {"mediaType": "application/vnd.ollama.image.model", "digest": "sha256:abc"}]}' > .ollama/models/manifests/registry.ollama.ai/library/de-ollama/7b""")
+        foto = "cd ~/.ollama && find . -type f -printf '%p %T@ %s\\n' | sort"
+        antes, (_, o, e) = en_pc("g", foto), c("ia")
+        assert re.search(r"de-ollama:7b +1 MB +sim-g$", o, re.M), o + e
+        c.prender("de-ollama", listas=["sim-g"])
+        assert "copi" not in c.dicho() and "sim-f" not in c.dicho(), c.dicho()
+        c.prendido.send_signal(signal.SIGINT)
+        c.prendido.wait(20)
+        c.prender("de-ollama:7b", "--en", "sim-f,sim-g", listas=["sim-f", "sim-g"])
+        assert "traigo el modelo de sim-g" in c.dicho() and "sim-f: copio" in c.dicho(), c.dicho()
+        igual(en_pc("g", foto), antes, "tocó la carpeta de Ollama")
+        en_pc("g", "chmod 0 ~/.ollama/models/manifests")
+        o, e = c("ia")[1:]
+        en_pc("g", "chmod 755 ~/.ollama/models/manifests")
+        assert "sim-g: en /home/dev/.ollama/models hay modelos que tu usuario no puede leer" in e, o + e
+        assert re.search(r"de-ollama:7b +1 MB +.*sim-f", c("ia")[1])
+
+
+def t_ia_no_entra():
+    with ia("grande") as c:
+        os.truncate(c.modelo, 900 << 30)
+        cod, o, e = sin_traza(c, "ia", str(c.modelo))
+        assert cod == 2 and "sim-f: el modelo no entra" in e and "sim-g: el modelo no entra" in e and "bajo" not in e, (cod, o, e)
+        cod, o, e = sin_traza(c, "ia", str(c.modelo), "--memoria", "100M")
+        assert cod == 2 and "lugar en el disco" in e, (cod, o, e)
+        igual(en_pc("f", "find ~/.enjambre/ia -name 'grande*'"), "")
+
+
+def t_ia_programa_cambiado():
+    """Usa la PC a: deja su ~/.enjambre/ia rota a propósito."""
+    with ia("suma", pcs="a") as c:
+        aca, bueno = c.casa / ".enjambre/ia", (TMP / "llama.tar.gz").read_bytes()
+        archivo = aca / "llama-b13368-bin-ubuntu-vulkan-x64.tar.gz"
+        (c.dir / "otro.tar.gz").write_bytes(bueno[:-1] + b"x")
+        c.env["LLAMA"] = "file://%s" % (c.dir / "otro.tar.gz")
+        cod, o, e = sin_traza(c, "ia", str(c.modelo), "--memoria", "100M")
+        assert cod == 2 and "no lo uso" in e, (cod, o, e)
+        igual(list(aca.iterdir()), [], "quedó lo que no servía")
+        c.env["LLAMA"] = "file:///no/existe"
+        cod, o, e = sin_traza(c, "ia", str(c.modelo), "--memoria", "100M")
+        assert cod == 2 and "a mano" in e, (cod, o, e)
+        del c.env["LLAMA"]
+        archivo.write_bytes(bueno[:1000])               # quedó a medio bajar
+        c.prender(listas=["sim-a"])
+        igual(archivo.read_bytes() == bueno, True)
+        c.prendido.send_signal(signal.SIGINT)
+        c.prendido.wait(20)
+        # Allá cambió, con el mismo largo y la misma fecha.
+        en_pc("a", "cd ~/.enjambre/ia && rm -r llama-b13368 && cp -p %s x && printf x | dd of=%s bs=1 seek=50 conv=notrunc && touch -r x %s && rm x"
+              % ((archivo.name,) * 3))
+        c.prender()
+        igual(c.prendido.wait(60), 1, c.dicho())
+        assert "llegó dañado" in c.dicho() and not c.notas("a")[1:], c.dicho()
+        c.prender(listas=["sim-a"])
+        assert "cerralo" in c("limpiar", "--ia")[2]
+        c.prendido.send_signal(signal.SIGINT)
+        c.prendido.wait(20)
+        en_pc("a", "echo mio > ~/mio.gguf")
+        cod, o, e = c("limpiar", "--ia")
+        assert cod == 0 and "sim-a: borrados" in o and "En esta PC hay" in o, (cod, o, e)
+        igual(en_pc("a", "ls -d ~/.enjambre/ia; cat ~/mio.gguf"), "mio")
+
+
+def no_se_puede_escribir(c):
+    """Ni en la otra PC ni, por error, en el disco de esta."""
+    igual(c.aca("(echo x > ~/datos/perdido) 2>/dev/null || echo NO; mkdir -p ~/datos/a/b 2>/dev/null || echo NO"), "NO\nNO\n")
+    igual(os.listdir(c.abajo), [])
+
+
+def t_datos_ida_y_vuelta():
+    c = CasoDatos("ida")
+    for args in (["datos"], ["correr", "--datos", "true"]):
+        cod, o, e = sin_traza(c, *args)
+        assert cod == 2 and "La primera vez: enjambre datos" in e, (cod, o, e)
+    cod, o, e = sin_traza(c, "datos", "sim-a:/no/existe")
+    assert cod == 2 and "sudo install" in e, (cod, o, e)
+    cod, o, e = sin_traza(c, "datos", c.carpeta + "/fin ")
+    assert cod == 2 and "termina en espacio" in e, (cod, o, e)
+    c.compartir()
+    igual(c.aca("cat ~/datos/saludo; echo chau > ~/datos/vuelta"), "hola\n")
+    igual(en_pc("a", "cat %s/vuelta" % c.disco), "chau")
+    for p in [c.abrir("datos") for _ in range(3)]:          # montarla de nuevo no cambia nada
+        o, e = p.communicate(timeout=100)
+        igual(p.returncode, 0, e)
+    igual(c.aca("grep -c %s /proc/self/mounts" % c.abajo), "1\n")
+    cod, o, e = c("datos", "soltar")
+    assert cod == 0 and "Soltada" in o, (cod, o, e)
+    no_se_puede_escribir(c)
+    c.compartir("--solo-leer")
+    igual(c.aca("(echo x > ~/datos/no) 2>/dev/null || cat ~/datos/saludo"), "hola\n")
+    c.compartir()
+    igual(c.aca("echo si > ~/datos/si; cat ~/datos/si"), "si\n")
+
+
+ESCRITOR = """import os, sys, time
+with open(os.path.expanduser('~/datos/registro'), 'w') as f:
+    for i in range(int(sys.argv[1])):
+        f.write('%d\\n' % i); f.flush(); os.fsync(f.fileno()); print(i, flush=True); time.sleep(.05)
+print('ENTERO')"""
+
+
+def t_datos_recien_escrito():
+    """Lo que otra tarea acaba de escribir allá se lee entero, aunque acá se haya mirado hace un segundo."""
+    c = CasoDatos("recien")
+    c.compartir()
+    igual(c.aca("ls ~/datos; cat ~/datos/saludo; stat -c %s ~/datos/saludo"), "saludo\nhola\n5\n")
+    en_pc("a", "seq 1 100000 >> {0}/saludo; touch {0}/nuevo".format(c.disco))
+    igual(c.aca("wc -c < ~/datos/saludo; sleep 1; ls ~/datos"), "588900\nnuevo\nsaludo\n")
+
+
+def t_datos_cambiar_de_carpeta():
+    """Una que allá es un enlace anda. Si la nueva no se puede montar, queda la que había."""
+    c = CasoDatos("cambiar")
+    c.compartir()
+    en_pc("a", "ln -s {0} {0}-enlace; mkdir {0}-rota".format(c.disco))
+    (c.dir / "sshfs").write_text('#!/bin/bash\ncase "$1" in *-rota*) echo se rompió >&2; exit 1;; esac\nexec /usr/bin/sshfs "$@"\n')
+    (c.dir / "sshfs").chmod(0o755)
+    c.env["PATH"] = "%s:/usr/local/bin:/usr/bin:/bin" % c.dir
+    cod, o, e = sin_traza(c, "datos", c.carpeta + "-rota")
+    assert cod == 2 and "se rompió" in e, (cod, o, e)
+    igual(c.aca("cat ~/datos/saludo"), "hola\n")
+    cod, o, e = c("datos")
+    assert cod == 0 and c.disco + " de sim-a" in o, (cod, o, e)
+    cod, o, e = c("datos", c.carpeta + "-enlace")
+    igual((cod, c.aca("cat ~/datos/saludo")), (0, "hola\n"), e)
+    igual(c("correr", "--datos", "--en", "aca", "--cpus", "1", "--memoria", "50M", "cat $DATOS/saludo")[:2], (0, "hola\n"))
+
+
+def t_datos_cierran_la_terminal():
+    """Mientras monta, ~/datos deja escribir: si lo cortan justo ahí, no puede quedar así."""
+    c = CasoDatos("terminal")
+    c.compartir()
+    igual(c("datos", "soltar")[0], 0)
+    (c.dir / "ssh-lento").mkdir()
+    (c.dir / "ssh-lento/ssh").write_text(
+        '#!/bin/bash\ncase " $* " in *" sftp "*) touch %s/conecta; until [ -e %s/sigue ]; do sleep .1; done;; esac\n'
+        'exec /usr/bin/ssh "$@"\n' % (c.dir, c.dir))
+    (c.dir / "ssh-lento/ssh").chmod(0o755)
+    c.env["PATH"] = "%s/ssh-lento:/usr/local/bin:/usr/bin:/bin" % c.dir
+    for corte in ("HUP", "TERM"):
+        p = c.lanzar("bash", "-c", "echo $$; exec %s/bin/enjambre datos" % RAIZ)
+        pid = p.stdout.readline().decode().strip()
+        hasta((c.dir / "conecta").exists, que="empezar a montar")
+        c.aca("kill -%s %s" % (corte, pid))
+        p.communicate(timeout=60)
+        igual(c.abajo.stat().st_mode & 0o777, 0o500, corte)
+        no_se_puede_escribir(c)
+        (c.dir / "conecta").unlink()
+    (c.dir / "sigue").touch()
+    igual(c("datos")[0], 0)
+    igual(c.aca("cat ~/datos/saludo"), "hola\n")
+
+
+def t_datos_corte_corto():
+    """Con cada línea confirmada con fsync, un corte menor que la tolerancia no pierde ninguna."""
+    red = Wifi("a")
+    c = CasoDatos("corto", redes={"a": red}, archivos={"e.py": ESCRITOR})
+    c.compartir()
+    p = c.lanzar("python3", "e.py", "200")
+    hasta(lambda: int(en_pc("a", "wc -l < %s/registro" % c.disco) or 0) > 20, que="escribir")
+    red.mudo = True
+    time.sleep(20)                      # más que los 15 s con los que cortan las demás conexiones
+    red.volver()
+    o, e = p.communicate(timeout=100)
+    assert p.returncode == 0 and o.endswith(b"ENTERO\n"), (p.returncode, o[-200:], e)
+    igual(en_pc("a", "cat %s/registro" % c.disco).split(), [str(i) for i in range(200)])
+
+
+def t_datos_corte_largo():
+    red = Wifi("a")
+    c = CasoDatos("largo", redes={"a": red}, archivos={"e.py": ESCRITOR}, tolerancia=12)
+    c.compartir()
+    p = c.lanzar("python3", "e.py", "100000")
+    hasta(lambda: en_pc("a", "cat %s/registro" % c.disco), que="escribir")
+    red.mudo = True
+    cod, o, e = sin_traza(c, "datos", limite=60)
+    assert cod == 2 and "sim-a no contesta" in e, (cod, o, e)
+    o, e = p.communicate(timeout=90)                        # recibe un error: no queda colgado
+    assert p.returncode == 1 and b"OSError" in e, (p.returncode, o[-200:], e)
+    red.volver()
+    confirmadas = [x for x in o.decode().split()]
+    hasta(lambda: c.aca("cat ~/datos/saludo") == "hola\n", que="que ande sin montarla de nuevo")
+    igual(en_pc("a", "cat %s/registro" % c.disco).split()[:len(confirmadas)], confirmadas)
+    igual(c("datos")[0], 0)
+
+
+def t_datos_muere_sshfs():
+    c = CasoDatos("muere")
+    c.compartir()
+    c.matar("sshfs")
+    no_se_puede_escribir(c)
+    c.aca("fusermount3 -uz ~/datos || fusermount -uz ~/datos")          # tampoco si alguien la limpia a mano
+    igual(c.aca("grep -c %s /proc/self/mounts" % c.abajo), "0\n")
+    no_se_puede_escribir(c)
+    c.compartir()
+    c.matar("sshfs")
+    igual(c("datos")[0], 0)
+    igual(c.aca("cat ~/datos/saludo"), "hola\n")
+
+
+def t_datos_soltar():
+    red = Wifi("a")
+    c = CasoDatos("soltar", redes={"a": red})
+    c.compartir()
+    p = c.lanzar("bash", "-c", "exec 3> ~/datos/abierto; echo ya; sleep 8765")
+    p.stdout.readline()
+    cod, o, e = sin_traza(c, "datos", "soltar")
+    assert cod == 2 and re.search(r"en uso: (bash|sleep) \(\d", e), (cod, o, e)
+    igual(c.aca("cat ~/datos/saludo"), "hola\n")
+    c.aca("pkill -f 'sleep 8765'")
+    p.communicate(timeout=20)
+    p = c.lanzar("bash", "-c", "while cat ~/datos/saludo; do sleep .1; done")
+    p.stdout.readline()
+    red.mudo = True
+    time.sleep(1)
+    cod, o, e = sin_traza(c, "datos", "soltar", limite=60)
+    assert cod == 0 and "No contestaba" in o, (cod, o, e)
+    p.communicate(timeout=20)                               # el que estaba trabado, terminó
+    igual((c.aca("grep -c %s /proc/self/mounts" % c.abajo), os.listdir(c.abajo)), ("0\n", []))
+    red.volver()
+    igual(c("datos")[0], 0)
+
+
+def t_datos_ajena():
+    c = CasoDatos("ajena")
+    c.abajo.mkdir()
+    (c.abajo / "tesis.txt").write_text("mía")
+    cod, o, e = sin_traza(c, "datos", c.carpeta)
+    assert cod == 2 and "no lo toco" in e, (cod, o, e)
+    igual((c.aca("cat ~/datos/tesis.txt; echo sigue > ~/datos/x"), (c.abajo / "x").read_text()), ("mía", "sigue\n"))
+    c.abajo.rename(c.dir / "otra")
+    c.abajo.symlink_to(c.dir / "otra")
+    cod, o, e = sin_traza(c, "datos")
+    assert cod == 2 and "no lo toco" in e, (cod, o, e)
+
+
+def t_datos_disco_sin_montar():
+    """Como un arranque sin el pool: la carpeta está, vacía y en el disco del sistema."""
+    c = CasoDatos("sinmontar")
+    c.compartir()
+    en_pc("a", "mv {0} {0}.pool; mkdir {0}".format(c.disco))
+    p = c.lanzar("bash", "-c", "cd ~/datos; echo ya; exec sleep 8766")
+    p.stdout.readline()
+    cod, o, e = sin_traza(c, "datos")                       # ya estaba montada: tampoco sirve
+    assert cod == 2 and "¿Está montado el disco" in e and "en uso: sleep" in e, (cod, o, e)
+    c.aca("pkill -f 'sleep 8766'")
+    p.communicate(timeout=20)
+    cod, o, e = sin_traza(c, "datos")
+    assert cod == 2 and "¿Está montado el disco" in e and "Soltada" in e, (cod, o, e)
+    no_se_puede_escribir(c)
+    for args in (["datos"], ["correr", "--cpus", "1", "--memoria", "50M", "--datos-escribir", "touch $DATOS/corrio"]):
+        cod, o, e = sin_traza(c, *args)
+        assert cod in (1, 2) and "¿Está montado el disco" in e, (args, cod, o, e)
+    igual(en_pc("a", "ls -A " + c.disco), "")
+    cod, o, e = c("datos", c.carpeta)                       # «sí, es otra: usala»
+    assert cod == 0 and "marca" in o, (cod, o, e)
+    igual(c.aca("ls ~/datos"), "")
+    en_pc("a", "rm -r {0}; mv {0}.pool {0}".format(c.disco))
+    cod, o, e = sin_traza(c, "datos")
+    assert cod == 2 and "¿Está montado el disco" in e, (cod, o, e)
+
+
+def t_datos_tarea():
+    """Primero en la PC del disco; si está ocupada, en la propia; en otra, nunca."""
+    c = CasoDatos("tarea", pcs="hb", ajustes={"h": "max_cpus = 1\n"}, archivos={"x": "x"})
+    tarea = ["--cpus", "1", "--memoria", "50M", "echo $ENJAMBRE_PC $DATOS; cat $DATOS/saludo"]
+    c.compartir()
+    alla, aca = "sim-h %s\nhola\n" % c.disco, "aca %s\nhola\n" % c.abajo
+    igual(c("correr", "--datos", *tarea)[:2], (0, alla))
+    cod, o, e = c("correr", "--datos", "--en", "sim-b", "true")
+    assert cod == 2 and "no ve la carpeta compartida" in e and "sim-h" in e, (cod, o, e)
+    igual(c("correr", "--datos", "--en", "aca", *tarea)[:2], (0, aca))
+    ocupa = c.abrir("correr", "--en", "sim-h", "--cpus", "1", "--memoria", "50M", "touch ~/ocupada; until [ -e ~/libre ]; do sleep .2; done")
+    hasta(lambda: en_pc("h", "ls ~/ocupada"), que="ocupar la del disco")
+    igual(c("correr", "--datos", *tarea)[:2], (0, aca))
+    c.escribir(".enjambre.ini", "[proyecto]\ndatos = leer\n")
+    cod, o, e = c("partir", "--todo", "--valores", "1,2", "--cpus", "1", "--memoria", "50M", "echo {}-$ENJAMBRE_PC; cat $DATOS/saludo")
+    assert cod == 0 and "1-aca" in o and "2-aca" in o and o.count("hola") == 2, (cod, o, e)
+    igual(c("datos", "soltar")[0], 0)
+    p = c.abrir("correr", *tarea)
+    hasta(lambda: "aca no la tiene montada" in "".join(x.read_text() for x in c.dir.glob("datos/registros/*")), que="decir por qué espera")
+    en_pc("h", "touch ~/libre")
+    igual((p.communicate(timeout=60)[0].decode(), p.returncode), (alla, 0))
+    ocupa.communicate(timeout=30)
+
+
+def t_datos_se_corta_en_el_medio():
+    """El comando no encuentra nada y termina con 0: igual hay que repetirlo donde está el disco."""
+    c = CasoDatos("medio", archivos={"x": "x"}, redes={"a": Wifi("a")})
+    c.compartir()
+    for i, que in enumerate(("sshfs", "ssh")):
+        c("pc", "pausar", "sim-a")
+        p = c.abrir("correr", "--cpus", "1", "--memoria", "50M", "--datos",
+                    "touch ../ya%d; [ $ENJAMBRE_PC = sim-a ] || until [ -e ../sigue%d ]; do sleep .1; done; "
+                    "for f in $DATOS/s*; do cat $f; done 2>/dev/null; echo FIN-$ENJAMBRE_PC" % (i, i))
+        hasta(lambda: (c.dir / ("ya%d" % i)).exists(), que="arrancar acá")
+        c("pc", "activar", "sim-a")
+        c.matar(que)
+        (c.dir / ("sigue%d" % i)).touch()
+        o, e = p.communicate(timeout=100)
+        o, e = o.decode(), e.decode()
+        assert p.returncode == 0 and "FIN-aca" in o and o.endswith("hola\nFIN-sim-a\n") and "se cortó" in e, (que, p.returncode, o, e)
+        igual(c("datos")[0], 0)
+
+
+def t_datos_proyecto_adentro():
+    """Un proyecto que está en ~/datos depende de la carpeta aunque no lo diga."""
+    c = CasoDatos("adentro")
+    c.compartir()
+    p = c.lanzar("bash", "-c", "mkdir ~/datos/p; cd ~/datos/p; touch Makefile f1 f2; exec %s/bin/enjambre correr --en aca --cpus 1 "
+                 "--memoria 50M 'touch ../ya; until [ -e %s/sigue ]; do sleep .1; done; ls f* 2>/dev/null | wc -l'" % (RAIZ, c.dir))
+    hasta(lambda: en_pc("a", "ls %s/ya" % c.disco), que="arrancar")
+    c.matar("sshfs")
+    (c.dir / "sigue").touch()
+    o, e = p.communicate(timeout=100)
+    assert p.returncode and "se cortó" in e.decode(), (p.returncode, o, e)
+
+
+def t_datos_se_pierde_la_del_disco():
+    """Con el disco lejos, acá tampoco hay carpeta: espera a que vuelva."""
+    red = Wifi("a")
+    c = CasoDatos("lejos", archivos={"x": "x"}, redes={"a": red}, tolerancia=12)
+    c.compartir()
+    p = c.abrir("correr", "--cpus", "1", "--memoria", "50M", "--datos",
+                "echo x >> ~/veces-lejos; [ $(wc -l < ~/veces-lejos) = 2 ] || sleep 300; echo $ENJAMBRE_PC; cat $DATOS/saludo")
+    hasta(lambda: en_pc("a", "cat ~/veces-lejos"), que="arrancar")
+    red.mudo = True
+    hasta(lambda: "aca: ~/datos no contesta" in (c.dir / "datos/registros/1.log").read_text(), que="probar acá")
+    red.volver()
+    o, e = p.communicate(timeout=100)
+    igual((p.returncode, o.decode()), (0, "sim-a\nhola\n"), e.decode())
+
+
+def t_datos_escribir_una_vez():
+    red = Wifi("a")
+    c = CasoDatos("escribir", archivos={"x": "x"}, redes={"a": red}, tolerancia=12)
+    c.compartir()
+    p = c.abrir("correr", "--cpus", "1", "--memoria", "50M", "--datos-escribir", "echo $ENJAMBRE_PC >> $DATOS/veces; sleep 60")
+    hasta(lambda: en_pc("a", "cat %s/veces" % c.disco), que="arrancar")
+    red.mudo = True
+    o, e = p.communicate(timeout=90)
+    igual(p.returncode, 75, e.decode())
+    red.volver()
+    time.sleep(3)
+    igual(en_pc("a", "cat %s/veces" % c.disco), "sim-a")
+    cod, o, e = c("correr", "--datos-escribir", "--en", "aca", "true")
+    assert cod == 2 and "no tiene el disco" in e, (cod, o, e)
 
 
 def t_partir_vivo_como_aca():
@@ -1173,6 +1988,7 @@ def principal():
     casos = [(n, f) for n, f in sorted(globals().items()) if n.startswith("t_") and filtro in n]
     inicio, malos = time.time(), []
     try:
+        empaquetar_llama()
         levantar()
         print("PCs simuladas listas en %.0f s" % (time.time() - inicio), flush=True)
 

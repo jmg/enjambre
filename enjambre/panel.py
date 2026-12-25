@@ -1,12 +1,14 @@
 """Panel web, solo lectura y solo desde esta PC."""
 import json
 import os
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import base, config, red, reparto
 from .agente import leer
 
+VISTAS, CANDADO = [0, set()], threading.Lock()       # cuándo se miró, y las conexiones que eran de este usuario
 PAGINA = r"""<!doctype html><html lang="es"><meta charset="utf-8"><title>enjambre</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
@@ -67,13 +69,24 @@ def estado():
             "antes": [fila(f) for f in reversed(base.lista(40)) if f["estado"] not in base.VIVAS]}
 
 
-def es_mia(puerto):
-    """¿La conexión es de este usuario? Los comandos no los tiene que ver otro de la misma PC."""
+def _mias():
+    """Los puertos de 127.0.0.1 desde los que está conectado este usuario."""
+    puertos = set()
     for linea in (leer("/proc/net/tcp") + leer("/proc/net/tcp6")).splitlines():
         c = linea.split()
-        if c[1].endswith("0100007F:%04X" % puerto) and c[7].isdigit() and int(c[7]) in (0, os.getuid()):
-            return True
-    return False
+        # Una que su dueño ya cerró figura como de root, sea de quien sea: de root, solo las abiertas (01).
+        if c[1][-13:-5] == "0100007F" and (c[7] == str(os.getuid()) or c[7] == "0" and c[3] == "01"):
+            puertos.add(int(c[1][-4:], 16))
+    return puertos
+
+
+def es_mia(puerto):
+    """¿La conexión es de este usuario? Los comandos no los tiene que ver otro de la misma PC."""
+    pregunta = time.monotonic()
+    with CANDADO:
+        if VISTAS[0] <= pregunta:       # con cientos a la vez, una lectura les sirve a todas las que esperaban
+            VISTAS[:] = time.monotonic(), _mias()
+        return puerto in VISTAS[1]
 
 
 class Pedido(BaseHTTPRequestHandler):
