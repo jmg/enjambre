@@ -113,6 +113,8 @@ def _rsync(pc, args, cortar=None, avisar=None):
     # modify-window: que compare la hora con decimales, por si algo cambió dos veces en un segundo.
     orden = ["setpriv", "--pdeathsig", "TERM",
              "rsync", "-a", "-z", "-s", "--modify-window=-1", "--timeout=15", "--partial-dir=.enjambre-parcial",
+             # vale en los dos sentidos: al traer, rsync se lo pasa a la otra PC
+             *(["--bwlimit=%dKB" % max(1, pc.tope_mbps * 125)] if pc.tope_mbps else []),
              "-e", shlex.join(ssh(pc)), *args]
     final = {}
 

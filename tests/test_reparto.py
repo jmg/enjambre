@@ -915,6 +915,24 @@ class ColaCargada(unittest.TestCase):
             self.assertEqual([p.nombre for p in config.pcs()], ["a", "b", "c"])
         self.assertEqual(leer.call_count, 1)
 
+    def test_tope_de_las_copias(self):
+        """tope_mbps llega a rsync, también con coma. Uno que rsync tomaría como «sin tope» no se acepta."""
+        class Hasta(BaseException):
+            pass
+
+        def orden():
+            with mock.patch.object(copia.subprocess, "Popen", side_effect=Hasta) as p, self.assertRaises(Hasta):
+                copia._rsync(config.buscar_pc("a"), ["x", "a:y"])
+            return [x for x in p.call_args[0][0] if x.startswith("--bwlimit")]
+        for texto, esperado in (("", []), ("tope_mbps = 0", []), ("tope_mbps = 40", ["--bwlimit=5000KB"]),
+                                ("tope_mbps = 2,5", ["--bwlimit=312KB"])):
+            config.ARCHIVO.write_text("[pc a]\nssh = a\n%s\n" % texto)
+            self.assertEqual(orden(), esperado, texto)
+        for texto in "-1", "nan", "inf", "0.001", "mucho":
+            config.ARCHIVO.write_text("[pc a]\nssh = a\ntope_mbps = %s\n" % texto)
+            with self.assertRaises(Error, msg=texto):
+                config.pcs()
+
     def test_mide_una_sola(self):
         def medir(pc, espera):
             time.sleep(0.2)

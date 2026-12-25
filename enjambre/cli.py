@@ -561,15 +561,17 @@ def probar(pc):
         if habla:
             print("✗ Imprime algo al entrar por SSH, y así no se puede copiar: suele ser un echo en su ~/.bashrc")
         vacio = time.monotonic() - inicio
-        bloque = os.urandom(1 << 20) * 24
+        tope = pc.tope_mbps / 8                     # con tope alcanza una muestra corta: no satura el Wi-Fi
+        mb = 4 if tope else 24
+        bloque = os.urandom(1 << 20) * mb
         inicio = time.monotonic()
         try:
             r = subprocess.run(red.ssh(pc) + [pc.ssh, "cat >/dev/null"], input=bloque, timeout=40)
             tardo = max(0.01, time.monotonic() - inicio - vacio)
             if r.returncode == 0:
-                v = 24 / tardo
-                print("%s Red: %.0f MB/s y %.1f s por conexión. Un proyecto de 100 MB tarda unos %.0f s la primera vez; "
-                      "después van solo los cambios" % ("✓" if v > 3 else "-", v, vacio, 100 / v))
+                v = min(mb / tardo, tope or 1e9)
+                print("%s Red: %.0f MB/s%s y %.1f s por conexión. Un proyecto de 100 MB tarda unos %.0f s la primera vez; "
+                      "después van solo los cambios" % ("✓" if v > 3 else "-", v, " (con el tope)" if v == tope else "", vacio, 100 / v))
         except subprocess.TimeoutExpired:
             print("- Red: menos de 1 MB/s, la primera copia de cada proyecto va a tardar")
     return 1 if falta_rsync or not pc.local and habla else 0

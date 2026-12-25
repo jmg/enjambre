@@ -265,9 +265,10 @@ Por PC, en `~/.config/enjambre/config.ini`:
 | Opción | Qué hace |
 |---|---|
 | `dejar_cpus`, `dejar_memoria` | Lo que queda libre para quien usa esa PC |
-| `max_cpus` | Lo más que puede usar |
+| `max_cpus` | Lo más que reserva entre todas las tareas. Para que además no puedan pasarse: `antes = taskset -acp 0,1 $$ >/dev/null` |
 | `preferencia` | Más alto, más tareas |
 | `tolerancia` | Segundos que espera a que vuelva la conexión (90). La tarea se corta 15 antes; con menos de 40, a la mitad |
+| `tope_mbps` | Lo más rápido que va cada copia, de ida y de vuelta, en megabits por segundo. Sin esto no hay tope. No vale para la carpeta compartida |
 | `antes` | Algo que correr antes de cada tarea, como cargar un entorno |
 
 ## Límites

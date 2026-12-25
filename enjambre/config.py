@@ -38,6 +38,13 @@ def megas(texto):
     return int(n * 1024) if m.group(2).lower() == "g" else int(n)
 
 
+def _tope(texto):
+    n = float(texto.replace(",", "."))
+    if not 0 <= n < 1e6 or 0 < n < 0.01:        # un negativo o un nan rsync los toma como «sin tope»
+        raise ValueError("«tope_mbps» tiene que ser 0 (sin tope) o más, en megabits por segundo, y dice «%s»" % texto)
+    return n
+
+
 @dataclass
 class PC:
     nombre: str
@@ -53,6 +60,7 @@ class PC:
     datos: str = ""            # la carpeta compartida: en la PC del disco, su ruta; en esta, ~/datos si está montada
     datos_id: str = ""         # la marca que tiene que tener. Solo en la PC del disco
     datos_solo_leer: bool = False
+    tope_mbps: float = 0       # lo más rápido que va cada copia, en megabits por segundo. 0: sin tope
 
     @property
     def corte(self):
@@ -147,7 +155,8 @@ def pcs(todas=False):
                         s.getint("dejar_cpus", 0), megas(s.get("dejar_memoria", "1G")),
                         s.getfloat("preferencia", 0), s.get("antes", ""), s.getboolean("activa", True),
                         max(10, s.getint("tolerancia", 90)), s.get("datos", "") if s.get("datos_id") else "",
-                        s.get("datos_id", ""), s.getboolean("datos_solo_leer", False))
+                        s.get("datos_id", ""), s.getboolean("datos_solo_leer", False),
+                        _tope(s.get("tope_mbps", "0")))
             except ValueError as e:
                 raise Error("%s, [%s]: %s" % (ARCHIVO, seccion, e))
             lista.append(pc)
