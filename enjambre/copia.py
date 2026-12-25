@@ -50,7 +50,8 @@ def claves_sin_copiar(proy):
 
 def _rsync(pc, args, cortar=None, avisar=None):
     """Con cortes en el medio sigue desde donde iba, también dentro de un archivo grande."""
-    orden = ["rsync", "-a", "-z", "-s", "--timeout=15", "--partial-dir=.enjambre-parcial",
+    # setpriv: si a enjambre lo matan, que no siga copiando solo.
+    orden = ["setpriv", "--pdeathsig", "TERM", "rsync", "-a", "-z", "-s", "--timeout=15", "--partial-dir=.enjambre-parcial",
              "-e", shlex.join(ssh(pc)), *args]
     final = {}
 

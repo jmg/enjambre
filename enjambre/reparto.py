@@ -15,7 +15,7 @@ def capacidad(pc, medida, reservas):
         "libres": min(cpus - reservadas, medida["cpus"] * (1 - medida["uso"])),
         "memoria_total": max(0, medida["memoria"] - pc.dejar_memoria),
         "memoria": medida["disponible"] - pc.dejar_memoria - pendiente,
-        "gpus": medida["gpus"], "gpus_usadas": sum(1 for r in reservas if r.get("gpu"))}
+        "gpus": medida["gpus"], "placa_muda": medida.get("placa_muda"), "gpus_usadas": sum(1 for r in reservas if r.get("gpu"))}
 
 
 def imposible(tarea, cap):
@@ -23,6 +23,8 @@ def imposible(tarea, cap):
     if tarea["memoria"] > cap["memoria_total"]:
         return "tiene %d MB para dar y pide %d" % (cap["memoria_total"], tarea["memoria"])
     if tarea.get("gpu"):
+        if cap["placa_muda"]:
+            return None         # nvidia-smi no llegó a contestar: hay que volver a preguntar
         if not cap["gpus"]:
             return "no tiene GPU"
         if max(g["memoria"] for g in cap["gpus"]) < tarea.get("gpu_memoria", 0):

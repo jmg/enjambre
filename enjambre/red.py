@@ -63,6 +63,7 @@ def revisada(m):
     return {**{k: str(m[k]) for k in ("host", "python", "arranque")},
             **{k: n(m[k]) for k in ("cpus", "uso", "carga", "memoria", "disponible", "disco_libre")},
             "gpus": [{"nombre": str(g["nombre"]), **{k: n(g[k]) for k in ("memoria", "libre", "uso")}} for g in m["gpus"]],
+            "placa_muda": bool(m["placa_muda"]),
             "activos": [{"uid": str(a["uid"]), "cpus": n(a["cpus"]), "memoria": n(a["memoria"]), "gpu": bool(a["gpu"])}
                         for a in m["activos"]]}
 

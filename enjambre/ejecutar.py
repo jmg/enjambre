@@ -97,7 +97,9 @@ class Ejecutor:
                                 "intentos=intentos+1, usada=0 WHERE id=?", (destino, time.time(), self.id))
                     return next(p for p in disponibles if p.nombre == destino)
             if time.monotonic() > avisado:
-                texto = "esperando lugar" if any(p.nombre in buenas for p in posibles) else \
+                mudas = [n for n in razones if pedido["gpu"] and buenas[n].get("placa_muda")]
+                texto = "espero a que conteste nvidia-smi en %s" % ", ".join(mudas) if mudas else \
+                    "esperando lugar" if any(p.nombre in buenas for p in posibles) else \
                     "ninguna PC contesta (%s)" % "; ".join("%s: %s" % x for x in errores.items())
                 if texto != dicho:
                     self.avisar(texto)

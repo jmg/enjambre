@@ -44,7 +44,7 @@ def reloj():
 
 def leer(ruta):
     try:
-        with open(ruta) as f:
+        with open(ruta, errors="replace") as f:     # el nombre de un proceso puede ser cualquier cosa
             return f.read()
     except OSError:
         return ""
@@ -101,12 +101,15 @@ def memoria():
 
 
 def placas():
+    """None si nvidia-smi no llegó a contestar: no es lo mismo que no tener."""
     try:
         r = subprocess.run(
             ["nvidia-smi", "--query-gpu=name,memory.total,memory.free,utilization.gpu",
              "--format=csv,noheader,nounits"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=4)
-    except (OSError, subprocess.TimeoutExpired):
+    except subprocess.TimeoutExpired:
+        return None
+    except OSError:
         return []
     salida = []
     if r.returncode == 0:
@@ -144,11 +147,11 @@ def medir():
     total2, quieto2 = tiempos_cpu()
     uso = 1 - (quieto2 - quieto) / float(max(1, total2 - total))
     mem, disponible = memoria()
-    disco = os.statvfs(os.path.expanduser("~"))
+    disco, gpus = os.statvfs(os.path.expanduser("~")), placas()
     return {
         "host": os.uname().nodename, "cpus": len(os.sched_getaffinity(0)),
         "uso": round(min(1, max(0, uso)), 3), "carga": os.getloadavg()[0],
-        "memoria": mem, "disponible": disponible, "gpus": placas(),
+        "memoria": mem, "disponible": disponible, "gpus": gpus or [], "placa_muda": gpus is None,
         "disco_libre": disco.f_bavail * disco.f_frsize // 1048576,
         "python": sys.version.split()[0], "activos": activos(),
         "arranque": leer("/proc/sys/kernel/random/boot_id").strip()}
