@@ -18,7 +18,8 @@ ARRANQUE = ("import sys;n=int(sys.stdin.buffer.readline());"
             "exec(compile(sys.stdin.buffer.read(n),'agente','exec'),{'__name__':'agente'})")
 SILENCIO = 12    # s sin noticias: se tira esa conexión y se abre otra
 FRESCA = 4       # s que vale una medida
-
+PASADA = 15      # s más que se la puede usar mientras otro enjambre toma la nueva
+MIDIENDO = threading.Lock()
 
 # Con esto no sirve insistir: no es la señal.
 SIN_VUELTA = ("Permission denied", "Host key verification failed", "Too many authentication failures")
@@ -29,20 +30,25 @@ class Perdida(Exception):
     """Se perdió la PC: la tarea puede ir a otra."""
 
 
+class Suelta(Perdida):
+    """La PC contesta y ahí ya no corre: no hace falta esperarla."""
+
+
 class Rechazo(Perdida):
     """ssh no pudo entrar."""
 
 
 class SinLugar(Perdida):
-    """La PC contesta, pero no le queda disco."""
+    """La PC contesta, pero no puede con esta tarea: sin disco, sin rsync o no pudo instalar."""
 
 
 def ssh(pc, tunel=False, espera=6):
     """Sin nada de ~/.ssh/config que rompa esto: terminal, comandos o puertos propios, ni la
-    conexión compartida (ControlMaster), que tras un corte deja colgadas a las nuevas."""
+    conexión compartida (ControlMaster), que tras un corte deja colgadas a las nuevas. Tampoco avisos
+    (Banner, cifrado viejo): al copiar parecerían errores de rsync."""
     return ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=%d" % espera, "-o", "ServerAliveInterval=5",
             "-o", "ServerAliveCountMax=3", "-o", "ConnectionAttempts=1", "-o", "ControlMaster=no",
-            "-o", "ControlPath=none", "-o", "RemoteCommand=none",
+            "-o", "ControlPath=none", "-o", "RemoteCommand=none", "-o", "LogLevel=ERROR",
             *([] if tunel else ["-o", "ClearAllForwardings=yes"]), *pc.opciones]
 
 
@@ -63,7 +69,7 @@ def revisada(m):
     return {**{k: str(m[k]) for k in ("host", "python", "arranque")},
             **{k: n(m[k]) for k in ("cpus", "uso", "carga", "memoria", "disponible", "disco_libre")},
             "gpus": [{"nombre": str(g["nombre"]), **{k: n(g[k]) for k in ("memoria", "libre", "uso")}} for g in m["gpus"]],
-            "activos": [{"uid": str(a["uid"]), "cpus": n(a["cpus"]), "memoria": n(a["memoria"]), "gpu": bool(a["gpu"])}
+            "activos": [{"uid": str(a["uid"]), "gpu": bool(a["gpu"]), **{k: n(a[k]) for k in ("cpus", "memoria", "usada")}}
                         for a in m["activos"]]}
 
 
@@ -110,11 +116,23 @@ def cortar_alla(pc, uids):
 
 def medidas(pcs, fresca=FRESCA):
     """{nombre: medida} de las que contestan. Guarda todo para la cola y el panel."""
-    ahora = time.time()
+    with MIDIENDO:      # las partes de un trabajo preguntan todas juntas: con la medida de una alcanza
+        return _medidas(pcs, fresca)
+
+
+def _me_toca(con, f, fresca):
+    """¿Hay que medir esa PC? Entre varios enjambres la mide uno, y los demás siguen con la de recién."""
+    pasada = time.time() - max(f["hora"] + fresca, f["caida_hasta"])
+    if pasada <= 0 or pasada > PASADA or not fresca:
+        return pasada > 0
+    return not f["midiendo"] and con.execute("UPDATE medidas SET midiendo=1 WHERE pc=? AND hora=? AND midiendo=0",
+                                             (f["pc"], f["hora"])).rowcount
+
+
+def _medidas(pcs, fresca):
     with base.abrir() as con:
         filas = {f["pc"]: dict(f) for f in con.execute("SELECT * FROM medidas")}
-    viejas = [p for p in pcs if p.nombre not in filas
-              or (ahora - filas[p.nombre]["hora"] > fresca and ahora > filas[p.nombre]["caida_hasta"])]
+        viejas = [p for p in pcs if p.nombre not in filas or _me_toca(con, filas[p.nombre], fresca)]
 
     def una(pc):
         # Una que ya estaba apagada no tiene que demorar cada comando.
@@ -200,8 +218,11 @@ def correr(pc, tarea, salida, medida=None, cortar=None, avisar=None):
         if e["fin"]:
             return e["fin"]
         if codigo == 3:
-            raise Perdida("la PC se reinició o perdió la tarea")
-        if pc.local or (not e["entro"] and codigo not in (255, None)) or any(x in error for x in SIN_VUELTA):
+            raise Suelta("la PC se reinició o perdió la tarea")
+        if codigo == 4 or "No space left on device" in error or "Disk quota exceeded" in error:
+            raise SinLugar("no le queda lugar en el disco")
+        # Si alguna vez entró, puede estar corriendo allá: hasta la tolerancia no se la puede dar por perdida.
+        if not e["entro"] and (pc.local or codigo not in (255, None) or any(x in error for x in SIN_VUELTA)):
             raise Perdida(error)
         if e["atrasada"]:
             try:
@@ -226,6 +247,7 @@ def _sesion(pc, tarea, e, salida, medida, cortar, volvio):
                          stderr=subprocess.PIPE, start_new_session=True)   # Ctrl-C lo manejamos nosotros
     errores = [b""]
     vista, mostrando = [time.monotonic()], [False]
+    llego = [(0, 0)]                    # bytes de esta conexión, desde MAGIA, y cuándo
 
     def leer_errores():
         for linea in p.stderr:
@@ -235,7 +257,9 @@ def _sesion(pc, tarea, e, salida, medida, cortar, volvio):
         datos = p.stdout.read(n)
         if len(datos) < n:
             raise EOFError
-        vista[0] = e["vista"] = time.monotonic()
+        vista[0] = e["vista"] = ahora = time.monotonic()
+        if llego[0][0]:
+            llego[0] = llego[0][0] + n, ahora
         return datos
 
     def leer():
@@ -244,6 +268,8 @@ def _sesion(pc, tarea, e, salida, medida, cortar, volvio):
             while not visto.endswith(MAGIA):        # se saltea lo que imprima un .bashrc
                 visto = (visto + exacto(1))[-len(MAGIA):]
             e["entro"] = True
+            llego[0] = len(MAGIA), time.monotonic()
+            latir()                             # recién con esto la lanza
             volvio()
             while True:
                 tipo, largo = struct.unpack(">cI", exacto(5))
@@ -255,8 +281,10 @@ def _sesion(pc, tarea, e, salida, medida, cortar, volvio):
                     mostrando[0] = True         # si acá frenan la salida (less), no es un corte
                     salida(tipo.decode(), datos)
                     mostrando[0] = False
-                elif tipo == b"m" and medida:
-                    medida(json.loads(datos))
+                elif tipo == b"m":
+                    latir()                 # con la tarea callada, es lo único que llega
+                    if medida:
+                        medida(json.loads(datos))
                 elif tipo == b"f":
                     e["fin"] = json.loads(datos)
                     return
@@ -272,12 +300,15 @@ def _sesion(pc, tarea, e, salida, medida, cortar, volvio):
         except (OSError, ValueError):
             pass
 
+    def latir():
+        mandar(b"%d %.3f %.3f\n" % (*llego[0], e["vista"]))
+
     hilos = [threading.Thread(target=f, daemon=True) for f in (leer, leer_errores)]
     for h in hilos:
         h.start()
     tirada = False
     try:
-        mandar(_sobre() + json.dumps({**tarea, "desde": e["desde"], "nueva": not e["entro"]}).encode() + b"\n")
+        mandar(_sobre() + json.dumps({**tarea, "desde": e["desde"], "nueva": not e["desde"]}).encode() + b"\n")
         proximo, pedido = 0, 0
         while hilos[0].is_alive():
             ahora = time.monotonic()
@@ -292,8 +323,10 @@ def _sesion(pc, tarea, e, salida, medida, cortar, volvio):
                 e["atrasada"] = tirada = True   # queda mucha salida por bajar, y ya no le importa a nadie
                 break
             if ahora >= proximo:
-                proximo = ahora + 3
-                mandar(b"cortar\n" if pedido else b"\n")
+                proximo = ahora + 1
+                latir()
+                if pedido:
+                    mandar(b"cortar\n")
             hilos[0].join(0.1)
         if e["roto"]:                   # no se pudo mostrar o guardar la salida: que no siga allá
             mandar(b"cortar\n")

@@ -7,6 +7,7 @@ import shlex
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -62,7 +63,7 @@ def recursos(a, proy):
     if a.traer and proy.subcarpeta != ".":      # lo que se escribe a mano es desde donde uno está
         traer = [os.path.join(proy.subcarpeta, t) for t in traer]
     for t in traer:                             # mejor ahora que después de una hora de trabajo
-        copia.adentro(proy, proy.raiz / os.path.dirname(t))
+        copia.adentro(proy, proy.raiz, t)
     limite = a.limite or p.get("limite")
     if a.en:
         config.buscar_pc(a.en)
@@ -93,7 +94,10 @@ def al_cortar(evento):
         if evento.is_set():
             raise KeyboardInterrupt
         evento.set()
-        avisar("cortando...")
+        try:
+            avisar("cortando...")
+        except OSError:         # cerraron la terminal
+            pass
     for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(s, manejar)
 
@@ -124,6 +128,21 @@ def hasta_que_cierren(evento):
     return mostrar
 
 
+CON_VALOR = "--cpus", "--en", "--memoria", "--traer", "--limite", "--prioridad", "--raiz", "--puerto"
+
+
+def gpu_sola(argv):
+    """--gpu "python3 entrenar.py": lo que sigue no es cuánta memoria de video, es el comando."""
+    argv, i = list(argv), 1
+    while i < len(argv) and argv[i] != "--":
+        if argv[i] == "--gpu" and not re.fullmatch(r"\d+([.,]\d+)?\s*[gGmM]?[bB]?|si|no", "".join(argv[i + 1:i + 2])):
+            argv[i] = "--gpu=si"
+        elif not argv[i].startswith("-") and argv[0] in ("correr", "encolar"):
+            break               # de acá en adelante es del comando
+        i += 2 if argv[i] in CON_VALOR else 1
+    return argv
+
+
 def opciones_atras(a):
     """enjambre correr "npm run build" --traer dist: con el comando entre comillas, lo que
     sigue son opciones. Sin comillas (enjambre correr make --traer x) es todo del comando."""
@@ -138,6 +157,12 @@ def opciones_atras(a):
             elif valor is not None and valor is not False and (nombre != "prioridad" or valor):
                 setattr(a, nombre, valor)
         a.comando = [antes]
+    elif a.comando[:1] != ["--"]:       # "./build.sh" --traer dist: las comillas acá no llegan
+        for x in a.comando[1:]:
+            if x.split("=")[0] in CON_VALOR[1:] + ("--una-vez", "--sin-preparar", "--sin-copiar", "--vivo"):
+                avisar("«%s» queda como parte del comando. Si es para enjambre, va antes: enjambre %s %s ... %s"
+                       % (x, a.que, x, a.comando[0]))
+                break
 
 
 def puertos_libres(puertos):
@@ -158,6 +183,8 @@ def c_correr(a):
     op["sin_copiar"] = a.sin_copiar
     op["puertos"] = [_puerto(x) for x in a.puerto or []]
     op["vivo"] = a.vivo
+    if a.sin_copiar and not a.traer:
+        op["traer"] = []                # el de .enjambre.ini
     if a.sin_copiar and (op["traer"] or a.vivo):
         raise Error("Con --sin-copiar no hay proyecto allá: sacá --traer y --vivo.")
     comando = comando_de(a.comando)
@@ -206,11 +233,13 @@ def c_tests(a):
     op["una_por_pc"] = True       # los tests suelen usar puertos y bases fijas
     extra = a.extra[1:] if a.extra[:1] == ["--"] else a.extra
     carpeta = proy.raiz / proy.subcarpeta
-    nombre, comandos = partir.partes_de_tests(carpeta, a.partes, extra, partir.pcs_utiles(_pedido(rec, op), avisar))
+    nombre, comandos = partir.partes_de_tests(carpeta, a.partes, extra, partir.pcs_utiles(_pedido(rec, op), avisar), avisar)
     n = len(comandos)
+    if nombre == "pytest" and n > 1:
+        op["inicio"] = partir.CON_PYTEST
     print("Tests con %s: %s" % (nombre, "%d partes" % n if n > 1 else "una sola parte"), flush=True)
     return _grupo(a, proy, [("%d/%d" % (i, n), c) for i, c in enumerate(comandos, 1)], rec, op,
-                  separar=time.strftime("%Y%m%d-%H%M%S"))
+                  separar=time.strftime("%Y%m%d-%H%M%S"), tests=nombre)
 
 
 def c_partir(a):
@@ -266,7 +295,7 @@ def c_blender(a):
     if not blend.is_file():
         raise Error("No encuentro %s." % a.archivo)
     proy = config.proyecto(blend.parent, a.raiz)
-    a.traer = a.traer or [str(Path(a.salida).parent)]
+    a.traer = (a.traer or []) + [str(Path(a.salida).parent)]
     rec, op = recursos(a, proy)
     if str(Path(a.salida).parent) == ".":
         raise Error("La salida tiene que ir en una carpeta. Ejemplo: --salida render/cuadro_####")
@@ -330,12 +359,12 @@ def c_ver(a):
         if ruta.exists():
             with open(ruta, "rb") as f:
                 f.seek(pos)
-                datos = f.read()
-            pos += len(datos)
-            salida_directa("o", datos)
+                for datos in iter(lambda: f.read(1 << 20), b""):
+                    pos += len(datos)
+                    salida_directa("o", datos)
         if not a.seguir or not viva:
             break
-        with base.abrir(True) as con:
+        with base.abrir() as con:
             base.limpiar_muertas(con)
         time.sleep(0.5)
     t = base.tarea(a.id)
@@ -406,8 +435,9 @@ def probar(pc):
     try:
         m = red.medir(pc)
     except red.Perdida as e:
-        print("✗ No contesta: %s" % e)
-        if not pc.local:
+        falta = "python3" in str(e) and not isinstance(e, red.Rechazo)
+        print("✗ Entra, pero falta Python 3.8 o más nuevo: sudo apt install python3" if falta else "✗ No contesta: %s" % e)
+        if not pc.local and not falta:
             print("  Tiene que entrar sin contraseña: ssh-copy-id %s, y después ssh %s true" % (pc.ssh, pc.ssh))
             print("  Cuando entre: enjambre pc probar %s" % pc.nombre)
         return 1
@@ -467,9 +497,10 @@ def c_limpiar(a):
         with base.abrir() as con:
             if con.execute("SELECT 1 FROM copias WHERE clave=?", (proy.clave,)).fetchone():
                 raise Error("Hay tareas de este proyecto corriendo: esperá a que terminen.")
-        for pc in config.pcs():
+        ruta = copia.carpeta(proy, 0)
+        ruta = ruta[:ruta.index(proy.clave) + len(proy.clave)]      # con todas sus copias
+        for pc in config.pcs(todas=True):
             if not pc.local:
-                ruta = ".enjambre/proyectos/" + proy.clave
                 r = subprocess.run(red.ssh(pc) + [pc.ssh, "rm -rf -- " + shlex.quote(ruta)], stdin=subprocess.DEVNULL)
                 print("%s: %s" % (pc.nombre, "borrada la copia de " + proy.raiz.name if r.returncode == 0 else "no se pudo"))
     return 0
@@ -561,7 +592,7 @@ def armar():
 
 
 def main(argv=None):
-    a = armar().parse_args(argv)
+    a = armar().parse_args(gpu_sola(sys.argv[1:] if argv is None else argv))
     try:
         return a.f(a)
     except Error as e:
@@ -570,6 +601,10 @@ def main(argv=None):
     except UnicodeEncodeError as e:
         print("enjambre: hay un nombre que no es UTF-8, y acá no lo puedo usar: %s"
               % config.sin_control(os.fsencode(e.object).decode("utf-8", "replace"))[:300], file=sys.stderr)
+        return 2
+    except sqlite3.Error as e:
+        print("enjambre: no puedo usar la cola de %s (%s). ¿Queda lugar en el disco?" % (config.DIR_DATOS, e),
+              file=sys.stderr)
         return 2
     except BrokenPipeError:         # enjambre cola | head
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())

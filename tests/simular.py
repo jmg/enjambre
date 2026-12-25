@@ -5,15 +5,18 @@ conectadas por un Wi-Fi simulado: demoras, señal que se va y conexiones que se 
 Usa la red común de Docker, sin crear ninguna. Uso: python3 tests/simular.py [filtro]
 """
 import asyncio
+import fcntl
 import hashlib
 import os
 import random
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
 import traceback
@@ -29,10 +32,12 @@ HILOS = os.cpu_count() or 4
 PCS = "abcde"        # la e casi no tiene disco
 IPS = {}
 LAZO = asyncio.new_event_loop()
+DISCO_E = threading.Lock()
 
 
 class Wifi:
-    """Entre ssh y la PC simulada. mudo: no pasa nada, sin avisar. cortado: se cae todo."""
+    """Entre ssh y la PC simulada. mudo: no pasa nada, sin avisar; "vuelta": no pasa lo que
+    contesta la PC. cortado: se cae todo."""
 
     def __init__(self, pc, mbs=25):
         self.pc, self.mbs, self.mudo, self.cortado, self.pasados, self.abiertas = pc, mbs, False, False, 0, set()
@@ -52,10 +57,10 @@ class Wifi:
             w.transport.abort()
             return
         self.abiertas |= {w, w2}
-        await asyncio.gather(self._pasar(r, w2), self._pasar(r2, w))
+        await asyncio.gather(self._pasar(r, w2, True), self._pasar(r2, w, "vuelta"))
         self.abiertas -= {w, w2}
 
-    async def _pasar(self, r, w):
+    async def _pasar(self, r, w, sentido):
         cola = asyncio.Queue(64)
 
         async def leer():
@@ -75,7 +80,7 @@ class Wifi:
             while True:
                 sale, datos = await cola.get()
                 await asyncio.sleep(max(0, sale - time.monotonic()))
-                while self.mudo:
+                while self.mudo in (True, sentido):
                     await asyncio.sleep(.05)
                 if not datos:
                     break
@@ -188,6 +193,14 @@ class Caso:
             p.kill()
             raise AssertionError("se colgó: %s\n%s" % (args, p.communicate()))
         return p.returncode, o.decode("utf-8", "replace"), e.decode("utf-8", "replace")
+
+
+def llena_el_disco(caso):
+    """De a uno: todos usan el de la e."""
+    def con_turno():
+        with DISCO_E:
+            caso()
+    return con_turno
 
 
 def igual(a, b, extra=""):
@@ -491,6 +504,7 @@ def t_raro_salida_cerrada():
     hasta(lambda: not en_pc("a", "pgrep -f yes-head"), 15, "que se corte allá")
 
 
+@llena_el_disco
 def t_raro_disco_lleno_corriendo():
     c = Caso("lleno", pcs="e", archivos={"x": "x"})
     cod, o, e = c("correr", "--cpus", "1", "--una-vez", "head -c 90000000 /dev/zero; echo LISTO >&2", limite=60)
@@ -499,6 +513,7 @@ def t_raro_disco_lleno_corriendo():
     igual(c("correr", "--cpus", "1", "echo sigue-sirviendo")[:2], (0, "sigue-sirviendo\n"))
 
 
+@llena_el_disco
 def t_raro_disco_lleno_copiando():
     c = Caso("nocabe", pcs="de", archivos={"x": "x"}, ajustes={"e": "preferencia = 50\n"})
     (c.p / "grande.bin").write_bytes(os.urandom(70_000_000))
@@ -506,7 +521,7 @@ def t_raro_disco_lleno_copiando():
     igual((cod, o), (0, "sim-d\n"), e)
     cod, o, e = c("correr", "--cpus", "1", "--en", "sim-e", "hostname")
     assert cod == 1 and "disco" in e, (cod, o, e)
-    igual(en_pc("e", "find ~/.enjambre/proyectos -size +1M"), "", "quedó ocupando el disco")
+    igual(en_pc("e", "find ~/enjambre-copias -size +1M"), "", "quedó ocupando el disco")
 
 
 def t_raro_cancelar_copiando():
@@ -801,7 +816,6 @@ def t_raro_misma_pc_dos_veces():
 
 
 def t_raro_puerto_ocupado():
-    import socket
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
     s.listen()
@@ -857,7 +871,7 @@ def t_seguro_lo_que_vuelve():
 def t_seguro_no_se_ve_con_ps():
     c = Caso("ps", pcs="c", archivos={"x": "x"}, ajustes={"c": "antes = export TOKEN=DE-ANTES"})
     p = c.abrir("correr", "--cpus", "1", "CLAVE=DEL-COMANDO; [ $TOKEN = DE-ANTES ] && touch ya; sleep 4; echo $CLAVE")
-    hasta(lambda: en_pc("c", "find ~/.enjambre/proyectos -name ya"), 30, "que arranque")
+    hasta(lambda: en_pc("c", "find ~/enjambre-copias -name ya"), 30, "que arranque")
     ps = en_pc("c", "ps axww -o args || cat /proc/[0-9]*/cmdline | tr '\\0' ' '")
     o, e = p.communicate(timeout=60)
     igual((p.returncode, o), (0, b"DEL-COMANDO\n"), e)
@@ -878,6 +892,257 @@ def t_seguro_pc_que_contesta_mal():
         assert "sim-b" in o, (malo[:30], cod, o, e)
         cod, o, e = sin_traza(c, "correr", "--cpus", "1", "--memoria", "50M", "hostname")
         igual((cod, o), (0, "sim-b\n"), e)
+
+
+def t_partir_vivo_como_aca():
+    """--vivo: lo que no se copia ni se mira ni se borra allá, y lo demás queda igual que acá."""
+    c = Caso("vivo4", archivos={"Cargo.toml": "", ".enjambre.ini": "[proyecto]\nexcluir = datos\npreparar = no\n", "datos/base.db": "aca",
+                                "target/app": "aca", ".env": "A=1", "cosa/x": "1", "borrame": "1", "s.sh": "echo ok", "v1/x": "v1", "v2/x": "v2"})
+    for enlace in ("actual", "otro"):
+        (c.p / enlace).symlink_to("v1")
+    p = c.abrir("correr", "--cpus", "1", "--en", "sim-b", "--vivo", "mkdir datos target; echo alla | tee datos/base.db > target/app; "
+                "pwd > ~/donde-vivo4; while sleep 0.2; do :; done")
+    donde = hasta(lambda: en_pc("b", "cat ~/donde-vivo4"), que="arrancar")
+    time.sleep(2)
+    shutil.rmtree(c.p / "datos")
+    shutil.rmtree(c.p / "target")
+    c.escribir(".env", "A=2")
+    time.sleep(3)
+    registro = c.dir / "datos/registros/1.log"
+    assert "cambios copiados" not in registro.read_text(), registro.read_text()
+    os.unlink(c.p / "actual")
+    (c.p / "actual").symlink_to("v2")
+    for x in ("otro", "borrame"):
+        os.unlink(c.p / x)
+    os.chmod(c.p / "s.sh", 0o755)
+    shutil.rmtree(c.p / "cosa")
+    c.escribir("cosa", "archivo")
+    ver = "cd '%s' && cat actual/x cosa && ./s.sh && ls" % donde
+    espero = "v2archivook actual Cargo.toml cosa datos s.sh target v1 v2".split()
+    hasta(lambda: sorted(en_pc("b", ver).split()) == sorted(espero), que="que quede como acá: " + en_pc("b", ver) + registro.read_text())
+    igual(en_pc("b", "cd '%s' && cat datos/base.db target/app" % donde), "alla\nalla")
+    p.send_signal(signal.SIGINT)
+    p.communicate(timeout=20)
+
+
+def t_partir_pytest_los_mismos_tests():
+    """Los que junta pytest solo, y no los que se llaman test_*.py. Rojo si no corrió ninguno."""
+    archivos = {"requirements.txt": "pytest==8.3.4\n", "pytest.ini": "[pytest]\npython_files = tests.py test_*.py\nnorecursedirs = viejo\n"
+                "addopts = -p no:cacheprovider --doctest-glob=*.rst\n", "uso.rst": ">>> print('DOCTEST')\nDOCTEST\n",
+                "conftest.py": "def pytest_collection_modifyitems(items):\n    items.reverse()\n",
+                "app/tests.py": "def test_roto():\n    assert not 'ESTE-FALLA'\n", "viejo/test_no.py": "assert 0"}
+    for i in range(4):
+        archivos["app/test_%d.py" % i] = "def test_x%d(): pass\n" % i
+    c = Caso("pytest2", archivos=archivos)
+    base = ["tests", "--cpus", "1", "--partes", "3", "--todo", "--", "-v"]
+    cod, o, e = c(*base)
+    igual(cod, 1, o + e)
+    igual(sorted(re.findall(r"\| (\S+)::\S+ (PASSED|FAILED)", o)), sorted(
+        [("app/test_%d.py" % i, "PASSED") for i in range(4)] + [("uso.rst", "PASSED"), ("app/tests.py", "FAILED")]), o)
+    cod, o, e = c(*base, "-k", "test_x2")
+    assert cod == 0 and "3 de 3 partes bien" in o and o.count("no corrió ningún test") == 2, (cod, o, e)
+    cod, o, e = c(*base, "-k", "nada_se_llama_asi")
+    assert cod == 1 and "No corrió ningún test" in o, (cod, o, e)
+    igual("".join(en_pc(x, "find /tmp -name 'enjambre_parte*' -user dev") for x in "ab"), "", "quedó el complemento")
+
+
+def t_partir_tests_que_no_corren():
+    """Los tests los genera pretest, y sin .git no los genera: todo «bien» sin correr nada."""
+    c = Caso("vacio", archivos={"package.json": '{"scripts":{"pretest":"[ ! -d .git ] || cp -r src gen","test":"node --test gen/*.js"}}'})
+    for i in range(3):
+        c.escribir("src/t%d.test.js" % i, "require('node:test')('x',()=>{})")
+    cod, o, e = c("tests", "--cpus", "1", "--partes", "3")
+    assert cod == 1 and ".git" in o, (cod, o, e)
+    (c.p / ".git/algo").write_text("x")
+    c.escribir(".enjambre.ini", "[proyecto]\nincluir = .git\n")
+    cod, o, e = c("tests", "--cpus", "1", "--partes", "3")
+    assert cod == 0 and "3 de 3 partes bien" in o, (cod, o, e)
+
+
+def t_partir_ordenes():
+    c = Caso("ordenes", archivos={"x": "x", "e.blend": "x", ".enjambre.ini": "[proyecto]\ntraer = coverage\n"})
+    basta = ["--cpus", "1", "--memoria", "50M"]
+    cod, o, e = c("correr", *basta, "--sin-copiar", "echo hola; ls")
+    igual((cod, o.split()[0]), (0, "hola"), e)
+    igual(c("correr", *basta, "--sin-copiar", "--traer", "y", "true")[0], 2)
+    cod, o, e = c("partir", "--frenar", "--partes", "2", *basta, "[ {parte} = 1 ] && sleep 60; sleep 2; exit 5")
+    igual(cod, 5, o + e)
+    for pc in "ab":
+        en_pc(pc, "mkdir -p ~/bin2; printf '#!/bin/bash\\nfor i in 1 2 3; do echo x > \"render/cuadro_000$i.png\"; done; mkdir -p otra; echo x > otra/y\\n' "
+                  "> ~/bin2/blender; chmod +x ~/bin2/blender")
+    cfg = c.dir / "cfg/config.ini"
+    cfg.write_text(cfg.read_text().replace("tolerancia", "antes = export PATH=~/bin2:$PATH\ntolerancia"))
+    cod, o, e = c("blender", "e.blend", "--cuadros", "1-3", "--traer", "otra", *basta)
+    igual((cod, len(list((c.p / "render").iterdir())), (c.p / "otra/y").exists()), (0, 3, True), o + e)
+    igual(c("correr", *basta, "--en", "sim-a", "pwd > ~/donde-ordenes")[0], 0)
+    donde = "ls -d \"$(cat ~/donde-ordenes)\""
+    assert en_pc("a", donde)
+    c("pc", "pausar", "sim-a")
+    cod, o, e = c("limpiar", "--copias")
+    assert cod == 0 and "sim-a: borrada" in o, (cod, o, e)
+    igual(en_pc("a", donde), "", "quedó la copia en la PC en pausa")
+
+
+def t_cola_se_pierde_una_hermana():
+    """La parte que vuelve a empezar no copia encima de la carpeta donde otra del grupo sigue corriendo."""
+    c = Caso("hermana", pcs="a", archivos={"x": "x"}, tolerancia=10)
+    p = c.abrir("partir", "--cpus", "1", "--memoria", "50M", "--partes", "2", "--todo",
+                "if [ {parte} = 1 ]; then echo MIO > mio.txt; until [ -e ~/hermana-2 ]; do sleep 0.2; done; cat mio.txt; "
+                "elif [ -e ~/hermana ]; then ls; touch ~/hermana-2; else touch ~/hermana; exec -a hermana-sleep sleep 99; fi")
+    hasta(lambda: en_pc("a", "pgrep -f ^hermana-sleep"), que="arrancar la 2")
+    time.sleep(1)
+    en_pc("a", "kill -9 $(ps -o ppid= -p $(pgrep -f ^hermana-sleep | head -1))")
+    o, e = p.communicate(timeout=con_carga(100))
+    igual((p.returncode, sorted(re.findall(r"\| (.*)", o.decode()))), (0, ["MIO", "x"]), o.decode() + e.decode())
+
+
+def t_cola_matan_al_que_abrio_el_puerto():
+    """El túnel no puede quedar vivo con el puerto ocupado."""
+    c = Caso("matatunel", pcs="b", archivos={"x": "x"}, tolerancia=12)
+    puerto = 10000 + os.getpid() % 9000
+    opciones = ("--cpus", "1", "--memoria", "50M", "--puerto", "%d:3200" % puerto)
+    p = c.abrir("correr", *opciones, "sleep 99")
+
+    def abierto():
+        with socket.socket() as s:
+            return s.connect_ex(("127.0.0.1", puerto)) == 0
+    hasta(abierto, que="abrir el puerto")
+    p.kill()
+    p.communicate()
+    hasta(lambda: not abierto(), 30, "que se cierre el puerto")
+    cod, o, e = c("correr", *opciones, "echo anda")
+    igual((cod, o), (0, "anda\n"), e)
+
+
+def t_copia_instala_donde_se_puede():
+    """Si en una PC no se puede instalar, sus partes van a la otra. Y lo que ve cada tarea de su carpeta."""
+    c = Caso("prepmal2", archivos={"x": "x", ".enjambre.ini": "[proyecto]\npreparar = echo g > generado; [ $(hostname) != sim-a ]"
+                                   " || { echo 'fatal: not a git repository' >&2; exit 9; }\n"}, ajustes={"a": "preferencia = 50\n"})
+    cod, o, e = c("partir", "--cpus", "1", "--memoria", "50M", "--partes", "8", "--todo", "cat generado; hostname; : {parte}")
+    igual((cod, o.count("| g\n"), o.count("| sim-b")), (0, 8, 8), o + e)
+    assert "incluir = .git" in o and "no se pudieron instalar" in o, o
+    cod, o, e = c("correr", "--cpus", "1", "--memoria", "50M", "cat generado; pwd; echo $COMPOSE_PROJECT_NAME")
+    igual(cod, 0, o + e)
+    generado, donde, compose = o.split()
+    assert generado == "g" and re.fullmatch(r"/home/dev/enjambre-copias/proyecto-prepmal2-\w+/c0/proyecto-prepmal2", donde), o
+    igual(compose, donde.split("/")[4] + "-c0")
+
+
+def t_copia_entorno_de_python():
+    """Falta python3-venv, se instala como pide el mensaje, y con solo un pyproject.toml anda."""
+    c = Caso("venv", pcs="c", archivos={
+        "pyproject.toml": "[build-system]\nrequires = ['setuptools']\nbuild-backend = 'setuptools.build_meta'\n[project]\n"
+        "name = 'cosa'\nversion = '1'\n[project.optional-dependencies]\ntest = ['iniconfig']\n",
+        "src/cosa/__init__.py": "X = 1\n", "test_cosa.py": "import cosa, iniconfig\ndef test_x():\n    assert cosa.X\n"})
+    mover = "mv /usr/lib/python3.*/ensurepip%s $(echo /usr/lib/python3.*/)ensurepip%s"
+    sh("docker", "exec", MARCA + "-c", "bash", "-c", mover % ("", ".no"))
+    try:
+        cod, o, e = c("correr", "--cpus", "1", "pytest -q")
+    finally:
+        sh("docker", "exec", MARCA + "-c", "bash", "-c", mover % (".no", ""))
+    assert cod == 1 and "python3-venv" in e, (cod, o, e)
+    for instala in (True, False):
+        cod, o, e = c("correr", "--cpus", "1", "pytest -q")
+        igual((cod, "1 passed" in o, "instalando" in e), (0, True, instala), o + e)
+
+
+def t_copia_disco_lleno_instalando():
+    c = Caso("prepllena", pcs="de", archivos={"x": "x", ".enjambre.ini": "[proyecto]\npreparar = head -c 60000000 /dev/zero > pesado\n"},
+             ajustes={"e": "preferencia = 50\n"})
+    cod, o, e = c("correr", "--cpus", "1", "--memoria", "50M", "hostname")
+    igual((cod, o), (0, "sim-d\n"), e)
+    assert "sim-e: se llenó el disco" in e, e
+    igual(en_pc("e", "find ~/enjambre-copias -name pesado"), "", "quedó ocupando el disco")
+
+
+def t_copia_irse_de_golpe():
+    """Con dos Ctrl-C seguidos, o si cierran la terminal, no queda un rsync borrando lo de la corrida siguiente."""
+    red = Wifi("d", mbs=2)
+    c = Caso("golpe", pcs="d", redes={"d": red})
+    (c.p / "pesado").write_bytes(os.urandom(60_000_000))
+    copias = lambda: en_pc("d", "readlink /proc/[0-9]*/cwd | grep proyecto-golpe")     # noqa: E731
+    aca = lambda: subprocess.run(["pgrep", "-f", "rsync.*%s" % c.p], stdout=subprocess.PIPE).stdout     # noqa: E731
+    for terminal in (False, True):
+        ella, nuestra = os.openpty()
+        p = subprocess.Popen([str(RAIZ / "bin/enjambre"), "correr", "--cpus", "1", "true"], cwd=c.p, env=c.env, stdin=nuestra, stdout=nuestra,
+                             stderr=nuestra, start_new_session=True, preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))
+        os.close(nuestra)
+        antes = red.pasados
+        hasta(lambda: red.pasados > antes + 2e6 and copias() and aca(), que="copiar")
+        if terminal:
+            os.close(ella)
+        else:
+            p.send_signal(signal.SIGINT)
+            time.sleep(0.02)
+            p.send_signal(signal.SIGINT)
+        p.wait(con_carga(20))
+        igual(aca(), b"", "sigue copiando, terminal=%s" % terminal)
+        hasta(lambda: not copias(), 20, "que termine allá")
+
+
+def t_copia_con_ssh_que_avisa():
+    """Un aviso de ssh no es un error de rsync, y un archivo que rsync igual pudo reemplazar tampoco."""
+    c = Caso("avisa", pcs="a", archivos={"a": "1", "datos/pg/x": "1"}, ssh_extra="Host sim-*\n LogLevel INFO\n")
+    igual(c("correr", "--cpus", "1", "pwd > ~/donde-avisa")[0], 0)
+    sh("docker", "exec", MARCA + "-a", "bash", "-c", "cd $(cat ~dev/donde-avisa) && chown root a && chmod 600 a")
+    c.escribir("a", "22")
+    os.chmod(c.p / "datos/pg", 0)
+    try:
+        cod, o, e = c("correr", "--cpus", "1", "cat a")
+    finally:
+        os.chmod(c.p / "datos/pg", 0o755)
+    igual((cod, o), (0, "22"), e)
+    assert "no puedo leer y no copio: datos/pg" in e and "Permanently" not in e, e
+
+
+def t_wifi_llegan_latidos_viejos():
+    """Lo que quedó en el camino llega cuando enjambre ya no espera a esa PC, y no tiene que mantener viva la tarea."""
+    red = Wifi("a")
+    c = Caso("latidos", redes={"a": red, "b": Wifi("b")}, tolerancia=50, ajustes={"a": "preferencia = 50\n"})
+    p = c.abrir("correr", "--sin-copiar", "--cpus", "1", "while date +%s.%N >> ~/latidos; do [ $(hostname) = sim-a ] || exit 0; sleep 0.1; done")
+    hasta(lambda: en_pc("a", "cat ~/latidos"), que="arrancar en a")
+    time.sleep(4)
+    red.mudo = True
+    time.sleep(28)
+    red.mudo = "vuelta"
+    o, e = p.communicate(timeout=con_carga(60))
+    igual(p.returncode, 0, e)
+    hasta(lambda: not en_pc("a", "find ~/latidos -newermt '-2 seconds'"), 60, "que a la corte")
+    ultimo, primero = float(en_pc("a", "tail -1 ~/latidos")), float(en_pc("b", "head -1 ~/latidos"))
+    assert ultimo < primero, "corrió en las dos a la vez: %.1f s" % (ultimo - primero)
+
+
+def t_raro_corte_de_luz():
+    """Con una sola PC: la tarea terminó, pero la PC se apagó antes de guardar lo último que escribió."""
+    red = Wifi("b")
+    c = Caso("luz", pcs="b", redes={"b": red})
+    p = c.abrir("correr", "--sin-copiar", "--cpus", "1", "echo v >> ~/veces-luz; echo EMPIEZA; sleep 4; seq 1 2000")
+    hasta(lambda: en_pc("b", "cat ~/veces-luz"), que="arrancar")
+    time.sleep(1)
+    red.cortar()
+    donde = en_pc("b", "dirname $(grep -l veces-luz ~/.enjambre/tareas/*/orden)")
+    hasta(lambda: en_pc("b", "ls %s/fin*" % donde), 30, "que termine sola")
+    en_pc("b", "cd %s && truncate -s 0 salida quien" % donde)
+    vuelve = time.time()
+    red.volver()
+    o, e = p.communicate(timeout=con_carga(80))
+    igual((p.returncode, o.decode().split()), (0, ["EMPIEZA"] * 2 + [str(i) for i in range(1, 2001)]), e.decode())
+    assert "ninguna PC contesta" not in e.decode() and time.time() - vuelve < con_carga(50), "esperó de más: " + e.decode()
+
+
+@llena_el_disco
+def t_raro_disco_lleno_antes_de_arrancar():
+    en_pc("e", "cat /dev/zero > ~/lleno")
+    try:
+        c = Caso("tope", pcs="be", ajustes={"e": "preferencia = 50\n"})
+        t = time.time()
+        cod, o, e = c("correr", "--sin-copiar", "--cpus", "1", "--en", "sim-e", "echo hola")
+        assert cod == 1 and "no le queda lugar en el disco" in e and "reinici" not in e, (cod, o, e)
+        assert time.time() - t < con_carga(20), "tardó %.0f s en decirlo" % (time.time() - t)
+        cod, o, e = c("correr", "--sin-copiar", "--cpus", "1", "hostname")
+        igual((cod, o), (0, "sim-b\n"), e)
+    finally:
+        en_pc("e", "rm ~/lleno")
 
 
 def t_zz_pc_apagada_y_congelada():

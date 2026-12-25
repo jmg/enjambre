@@ -1,14 +1,30 @@
+import contextlib
+import io
 import json
 import os
+import re
+import sqlite3
+import shutil
+import signal
+import struct
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+import warnings
 from pathlib import Path
 from unittest import mock
 
-from enjambre import base, config, copia, partir, reparto
+from enjambre import base, cli, config, copia, ejecutar, partir, red, reparto
+
+from enjambre import base, config, copia, partir, red, reparto
+
+from enjambre import agente, base, config, copia, partir, red, reparto
 from enjambre.config import PC, Error
+from enjambre.ejecutar import Ejecutor
 
 
 def medida(cpus=12, uso=0.0, mem=32000, disp=28000, gpus=()):
@@ -124,11 +140,11 @@ class Carpeta(unittest.TestCase):
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text(texto)
 
-    def partes(self, script, n=2):
+    def partes(self, script, n=2, **k):
         self.poner("package.json", json.dumps({"scripts": {"test": script}}))
         for i in range(5):
             self.poner("src/a%d.test.js" % i)
-        return partir.partes_de_tests(self.d, n, [], 2)
+        return partir.partes_de_tests(self.d, n, [], 2, **k)
 
     def test_comandos_de_tests(self):
         for script, espero in (
@@ -172,8 +188,8 @@ class Carpeta(unittest.TestCase):
         for raiz in ('{"workspaces": ["web"]}', '{}'):
             self.poner("package.json", raiz)
             self.poner("package-lock.json", "{}")
-            comando = copia.preparacion(config.Proyecto(self.d))[0]
-            self.assertEqual("cd web" in comando, "workspaces" not in raiz)
+            carpetas = [x[0] for x in copia.preparacion(config.Proyecto(self.d))]
+            self.assertEqual(carpetas, ["."] if "workspaces" in raiz else [".", "web"])
 
     def test_nombres_que_no_son_utf8(self):
         self.assertEqual(partir.citar(os.fsdecode(b"a'\\\xf1")), "$'a\\047\\134\\361'")
@@ -186,32 +202,33 @@ class Carpeta(unittest.TestCase):
                 'rsync: %sopendir "/p/priv" failed: Permission denied (13)\n'
                 'rsync: %sopendir "/home/x/.enjambre/c0/pg" failed: Permission denied (13)\n'
                 'rsync error: some files/attrs were not transferred (code 23)' % (quien, quien), Path("/p")),
-                (["priv"], True, []))
+                (["priv"], [], True, []))
         grave = 'rsync: [receiver] mkstemp "/home/x/a.Xy" failed: Permission denied (13)'
-        self.assertEqual(copia.problemas(grave, Path("/p")), ([], False, [grave]))
+        self.assertEqual(copia.problemas(grave, Path("/p")), ([], [], False, [grave]))
+        self.assertEqual(copia.problemas(
+            '** WARNING: connection is not using a post-quantum key exchange algorithm.\nSolo personal autorizado\n'
+            'rsync: failed to open "/home/x/a", continuing: Permission denied (13)\n' + grave, Path("/p")), ([], [], False, [grave]))
+        self.assertEqual(copia.problemas(
+            'rsync: read errors mapping "/p/sub/b.js": No data available (61)\n'
+            'WARNING: sub/b.js failed verification -- update discarded (will try again).\n'
+            'rsync: [sender] send_files failed to open "/p/e": Too many levels of symbolic links (40)\n'
+            'ERROR: sub/b.js failed verification -- update discarded.', Path("/p")), ([], ["sub/b.js", "e"], False, []))
 
     def test_no_mas_partes_que_archivos(self):
         self.assertEqual(len(self.partes("vitest run", 50)[1]), 5)
-
-    def test_pytest_todos_una_vez(self):
-        for i in range(7):
-            self.poner("tests/test_%d.py" % i, "x" * i * 100)
-        nombre, comandos = partir.partes_de_tests(self.d, 3, ["-x"], 1)
-        vistos = sorted(p for c in comandos for p in c.split() if p.endswith(".py"))
-        self.assertEqual((nombre, len(comandos)), ("pytest", 3))
-        self.assertEqual(vistos, ["tests/test_%d.py" % i for i in range(7)])
-        self.assertTrue(all(c.endswith(" -x") for c in comandos))
 
     def test_preparacion_cambia_con_los_archivos(self):
         self.poner("package-lock.json", "{}")
         self.poner("server/requirements.txt", "flask")
         p = config.Proyecto(self.d)
-        comando, huella = copia.preparacion(p)
-        self.assertIn("npm ci", comando)
-        self.assertIn("cd server", comando)
+        raiz, server = copia.preparacion(p)
+        self.assertIn("npm ci", raiz[1])
+        self.assertIn("cd server", server[1])
         self.poner("server/requirements.txt", "django")
-        self.assertNotEqual(copia.preparacion(p)[1], huella)
-        self.assertEqual(copia.preparacion(config.Proyecto(self.d, ".", {"preparar": "no"})), (None, None))
+        raiz2, server2 = copia.preparacion(p)
+        self.assertEqual((raiz2, server2[:2]), (raiz, server[:2]))
+        self.assertNotEqual(server2[2], server[2])
+        self.assertEqual(copia.preparacion(config.Proyecto(self.d, ".", {"preparar": "no"})), [])
 
     def test_proyecto(self):
         (self.d / "p/.git").mkdir(parents=True)
@@ -240,7 +257,7 @@ class Cola(unittest.TestCase):
                 r = base.reservas(con, {"a": medida_})["a"]
             self.assertEqual(sorted(x["uid"] for x in r),
                              sorted([uids["corriendo"].split("-")[0], uids["cancelada"], "ajena-1"]))
-            self.assertEqual(base.huerfanas("a", medida_), [uids["lista"], uids["fallo"], uids["cancelada"]])
+            self.assertEqual(base.huerfanas(medida_), [uids["lista"], uids["fallo"], uids["cancelada"]])
             self.assertTrue(base.hubo_cortes(60))
 
 
@@ -265,6 +282,1017 @@ class Textos(unittest.TestCase):
         self.assertEqual(partir.rango("1-10", 4), [(1, 4), (5, 8), (9, 10)])
         with self.assertRaises(Error):
             partir.rango("9-2", 1)
+
+
+# Lo que el complemento usa de pytest, para probarlo sin tenerlo instalado.
+PYTEST = """import os, sys, types
+from importlib import import_module
+from pathlib import Path
+from pytest import hookimpl
+ajenos = []
+config = types.SimpleNamespace(hook=types.SimpleNamespace(pytest_deselected=lambda items: ajenos.extend(items)))
+items = [types.SimpleNamespace(path=f) for f in sorted(Path.cwd().rglob("*")) if f.suffix in (".py", ".rst")
+         and "pytest" not in f.parts and f.name not in os.environ.get("FALTA", "").split()]
+if "-p" in sys.argv:
+    p, total = import_module(sys.argv[sys.argv.index("-p") + 1]), len(items)
+    p.pytest_collection_modifyitems(config, items)
+    assert len(items) + len(ajenos) == total
+for x in items:
+    print("CORRE", x.path.name, *sys.argv[3:])
+sesion = types.SimpleNamespace(config=config, exitstatus=0 if items else 5)
+if "-p" in sys.argv:
+    p.pytest_sessionfinish(sesion, sesion.exitstatus)
+sys.exit(sesion.exitstatus)
+"""
+
+
+class Partes(unittest.TestCase):
+    setUp, poner, partes = Carpeta.setUp, Carpeta.poner, Carpeta.partes
+
+    def pytest(self, partes, falta=()):
+        """Corre cada parte como en la otra PC. `falta`: por parte, el archivo que esa PC no junta."""
+        self.poner("pytest/__init__.py", "hookimpl = lambda **k: lambda f: f")
+        self.poner("pytest/__main__.py", PYTEST)
+        nombre, comandos = partir.partes_de_tests(self.d, partes, ["-x"], 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            r = [subprocess.run(["bash", "-c", partir.CON_PYTEST + c], cwd=self.d, stdout=subprocess.PIPE, text=True, env={
+                **os.environ, "TMPDIR": tmp, "FALTA": dict(enumerate(falta)).get(i, "")}) for i, c in enumerate(comandos)]
+            self.assertEqual((nombre, os.listdir(tmp)), ("pytest", []))
+        return [x.returncode for x in r], [re.findall(r"CORRE (\S+) -x", x.stdout) for x in r], [x.stdout for x in r]
+
+    def test_pytest_los_mismos_una_vez(self):
+        for i in range(7):
+            self.poner("tests/test_%d.py" % i, "x" * i * 100)
+        self.poner("tests.py")                  # estos dos los junta solo pytest
+        self.poner("docs/uso.rst")
+        codigos, corrio, _ = self.pytest(3)
+        todos = sorted(["test_%d.py" % i for i in range(7)] + ["tests.py", "uso.rst"])
+        self.assertEqual((codigos, sorted(sum(corrio, []))), ([0, 0, 0], todos))
+        self.assertTrue(all(corrio), corrio)
+        # Si una PC no junta un archivo, los demás no cambian de parte: ninguno queda sin correr.
+        for falta in todos[::4]:
+            self.assertEqual(self.pytest(3, [falta])[1], [[x for x in corrio[0] if x != falta], *corrio[1:]])
+
+    def test_pytest_parte_vacia(self):
+        self.poner("test_a.py")
+        self.poner("test_b.py")
+        codigos, corrio, salida = self.pytest(2, ["test_a.py test_b.py"])
+        self.assertEqual((codigos, corrio[0]), ([0, 0], []))
+        self.assertEqual(salida[0], partir.NINGUNO + "\n")
+
+    def test_pytest_por_su_configuracion(self):
+        self.poner("app/tests.py")
+        self.assertRaises(Error, partir.detectar_tests, self.d)
+        self.poner("pytest.ini", "[pytest]\npython_files = tests.py\n")
+        self.assertEqual(partir.partes_de_tests(self.d, 4, [], 2), ("pytest", ["python3 -m pytest"]))
+
+    def test_partes_parejas(self):
+        archivos = [("t/test_%d.py" % i, 100 + i * i) for i in range(40)]
+        semilla, *cortes = partir.cortes(archivos, 5)
+        cargas = [0] * 5
+        for a, peso in archivos:
+            cargas[sum(c < partir.huella(semilla, a) for c in cortes)] += peso
+        self.assertLess(max(cargas), 1.15 * sum(cargas) / 5)
+        self.assertEqual([len(partir.cortes(archivos[:n], n)) for n in (2, 3, 4)], [2, 3, 4])
+
+    def test_sin_minimo_de_cobertura(self):
+        cero = " --coverage.thresholds.100=false" + "".join(
+            " --coverage.thresholds.%s=0" % x for x in ("lines", "functions", "statements", "branches"))
+        for script, archivo, texto, espero in (
+                ("jest --coverage", "jest.config.js", "coverageThreshold: {}", " --coverageThreshold='{}'"),
+                ("jest", "jest.config.js", "coverageThreshold: {}", None),
+                ("jest --coverage", "jest.config.js", "", None),
+                ("vitest run --coverage", "vite.config.ts", "thresholds: { 100: true }", cero),
+                ("vitest run", "vitest.config.ts", "coverage: {enabled: true, thresholds: {}}", cero)):
+            with self.subTest(script + texto):
+                self.poner(archivo, texto)
+                avisos = []
+                comando = self.partes(script, avisar=avisos.append)[1][0]
+                self.assertEqual((comando, len(avisos)), (script + " --passWithNoTests --shard=1/2" + (espero or ""), int(bool(espero))))
+                (self.d / archivo).unlink()
+        # Vitest no acepta dos veces la misma opción.
+        self.assertEqual(self.partes("vitest run --coverage --coverage.thresholds.lines=90")[1][0],
+                         "vitest run --coverage --passWithNoTests --shard=1/2" + cero)
+
+    def test_sin_minimo_de_cobertura_pytest(self):
+        self.poner("test_a.py")
+        self.poner("test_b.py")
+        for ini, saca in (("[tool.pytest.ini_options]\naddopts = [\n  '-v',\n  '--cov=x',\n]\n[tool.coverage.report]\nfail_under = 90", True),
+                          ("[tool.pytest.ini_options]\naddopts = '--cov=x --cov-fail-under=90'", True),
+                          ("[tool.pytest.ini_options]\naddopts = '--cov=x'", False),
+                          ("[tool.x]\naddopts = '-v'\ncmd = 'pytest --cov=x --cov-fail-under=90'", False)):
+            self.poner("pyproject.toml", ini)
+            comandos = partir.partes_de_tests(self.d, 2, [], 2)[1]
+            self.assertEqual([c.endswith(" --cov-fail-under=0") for c in comandos], [saca] * 2, ini)
+
+    def test_create_react_app(self):
+        self.assertEqual(self.partes("react-scripts test"), ("npm test", ["CI=true npm test"]))
+
+    def test_ninguna_parte_corrio(self):
+        for nombre, texto, espero in (
+                ("node --test", "\x1b[34mℹ tests 0\x1b[39m\nℹ suites 0\n", True), ("node --test", "# tests 0\n# suites 0\n", True),
+                ("node --test", "tests 0\nℹ tests 3\n", False), ("jest", "No tests found, exiting with code 0\n", True),
+                ("vitest", "\n\x1b[31mNo test files found, exiting with code 0\x1b[39m\n\nfilter: x\n", True),
+                ("vitest", " Test Files  2 passed (2)\n", False), ("playwright", "\n", True), ("playwright", "  2 passed (8.2s)\n", False),
+                ("pytest", partir.NINGUNO + "\n", True), ("pytest", "==== 3 passed, 9 deselected in 1s ====\n", False),
+                ("go test", "?   \tx/a\t[no test files]\nok  \tx/b\t0.002s [no tests to run]\n", True),
+                ("go test", "?   \tx/a\t[no test files]\nok  \tx/b\t0.002s\n", False), ("npm test", "No tests found\n", False)):
+            self.poner("reg", "[enjambre] copiando a x\nInstalando...\ntests 5\n[enjambre] corriendo en x\n" + texto + "[enjambre] fin\n")
+            self.assertEqual(partir.sin_tests(nombre, self.d / "reg"), espero, (nombre, texto))
+
+    def grupo(self, codigos, salida=(), **k):
+        """correr_grupo con un Ejecutor de mentira. Devuelve (código, lo que mostró)."""
+        class Falso:
+            def __init__(self, id_, proy, grupo, mostrar, avisar):
+                self.id, self.mostrar = id_, mostrar
+
+            def correr(self):
+                codigo = codigos[self.id - 1]
+                with open(base.registro(self.id), "ab") as f:
+                    for x in salida:
+                        f.write(x)
+                        self.mostrar("o", x)
+                base.poner(self.id, estado="cancelada" if codigo == 130 else "fallo" if codigo else "lista", codigo=codigo, pc="a")
+                return codigo
+        dicho = []
+        with mock.patch.object(config, "DIR_DATOS", self.d / "datos"), mock.patch.object(partir, "Ejecutor", Falso):
+            r = partir.correr_grupo(config.Proyecto(self.d), [("p%d" % i, "x") for i in range(len(codigos))], {}, cpus=1,
+                                    memoria=1, gpu=False, prioridad=0, decir=dicho.append, **k)
+        self.addCleanup(subprocess.run, ["rm", "-rf", str(self.d / "datos")])
+        return r, dicho
+
+    def test_codigo_del_grupo(self):
+        self.assertEqual(self.grupo([130, 0, 5])[0], 5)
+
+    def test_codigo_del_grupo_cancelado(self):
+        self.assertEqual(self.grupo([130, 0])[0], 130)
+
+    def test_rojo_si_ninguna_corrio(self):
+        r, dicho = self.grupo([0, 0], [b"# tests 0\n"], tests="node --test")
+        self.assertEqual((r, dicho[-1][:27]), (1, "✗ No corrió ningún test. ¿E"))
+
+    def test_linea_sin_fin(self):
+        """El costo no puede crecer con el cuadrado de lo que escribe."""
+        antes = time.process_time()
+        _, dicho = self.grupo([0], [b"x" * 4096] * 1500, todo=True)
+        self.assertEqual(sum(x.count("x") for x in dicho), 4096 * 1500)
+        self.assertLess(time.process_time() - antes, 4)
+
+    def test_mucha_salida_guardada(self):
+        antes = time.process_time()
+        _, dicho = self.grupo([1], [b"linea %d de una salida larga\n" % i for i in range(30000)] + [b"FIN\n"])
+        self.assertEqual((dicho[-2], len(dicho)), ("    FIN", 83))
+        self.assertLess(time.process_time() - antes, 4)
+
+
+class Vivo(unittest.TestCase):
+    setUp, poner, partes = Carpeta.setUp, Carpeta.poner, Carpeta.partes
+
+    def test_saltea_lo_mismo_que_rsync(self):
+        for x in ("a.js", ".env", ".env.test", "dist/x", "web/dist/y", "web/src/z.pem", "web/src/a.txt", "web/x/src/b.txt", "target/o",
+                  "web/target/o", "node_modules/m/i.js", "datos/base.db", "web/datos", "tmp1/a/f", "tmp1/g", "[a]/x", "v/a/b/c", "v/c"):
+            self.poner(x, "x")
+        (self.d / "enlace").symlink_to("web")
+        self.poner("Cargo.toml")
+        for excluir in ("/dist, *.pem, datos/", "web/src, tmp?/*, dist/***", "web/**, [!a]*1", "web/*/b.txt, **/a/f, [[]a], v/**/c", ""):
+            proy = config.Proyecto(self.d, ".", {"excluir": excluir, "incluir": ".env" if "pem" in excluir else ""})
+            r = subprocess.run(["rsync", "-rln", "--out-format=%n", *copia.filtros(proy), "%s/" % self.d, "%s/no/" % self.d],
+                               stdout=subprocess.PIPE, text=True, check=True).stdout.splitlines()
+            e = ejecutar.Ejecutor.__new__(ejecutar.Ejecutor)
+            e.proy = proy
+            archivos, carpetas = e._foto()
+            self.assertEqual(sorted([*archivos, *(x + "/" for x in carpetas)]), sorted(x for x in r if x != "./"), excluir)
+
+    def test_foto_ve_enlaces_y_permisos(self):
+        self.poner("v1/x")
+        self.poner("v2/x")
+        self.poner("s.sh")
+        (self.d / "actual").symlink_to("v1")
+        e = ejecutar.Ejecutor.__new__(ejecutar.Ejecutor)
+        e.proy = config.Proyecto(self.d)
+        antes = e._foto()
+        (self.d / "s.sh").chmod(0o755)
+        self.assertNotEqual(antes, e._foto())
+        antes = e._foto()
+        (self.d / "actual").unlink()
+        self.assertEqual(set(antes[0]) - set(e._foto()[0]), {"actual"})
+
+    def test_vivo_borra_lo_que_se_borro(self):
+        """Con una carpeta en lugar de la otra PC, y lo que pasa acá antes de cada vuelta."""
+        self.poner("a", "1")
+        self.poner("cosa/x")
+        hay, dicho = [], []
+
+        def llevar(pc, proy, n, cortar=None, avisar=None, borrar=True):
+            if (self.d / "a").read_text() == "2" and "rama" not in str(hay):
+                self.poner("rama/x")            # un git checkout a mitad de la copia
+            subprocess.run(["rsync", "-a", *copia.filtros(proy), "%s/" % self.d, alla], check=True, stderr=subprocess.DEVNULL)
+
+        def pasa(*cosas):
+            hay.append(sorted(os.listdir(alla)))
+            for f, *args in cosas:
+                f(*args)
+        pasos = iter([(), [(self.poner, "a", "2")], [(shutil.rmtree, self.d / "rama")], [(self.poner, "a", "3")],
+                      [(shutil.rmtree, self.d / "cosa"), (self.poner, "cosa", "un archivo")], ()])
+        parar = mock.Mock()
+        parar.wait = lambda _: pasa(*next(pasos)) if len(hay) < 6 else True
+        with tempfile.TemporaryDirectory() as alla, mock.patch.object(copia, "llevar", llevar), \
+                mock.patch.object(copia, "carpeta", lambda *_: alla), \
+                mock.patch.object(copia, "ssh", lambda pc: ["bash", "-c", 'eval "$1"']):
+            e = ejecutar.Ejecutor.__new__(ejecutar.Ejecutor)
+            e.proy, e.avisar = config.Proyecto(self.d), dicho.append
+            llevar(B, e.proy, 0)
+            e._vivo(B, 0, parar, e._foto())
+            self.assertEqual((Path(alla) / "cosa").read_text(), "un archivo")
+        self.assertEqual(hay, [["a", "cosa"]] * 2 + [["a", "cosa", "rama"]] + [["a", "cosa"]] * 3)
+        self.assertEqual(dicho, ["cambios copiados a b"] * 4)
+
+
+class Ordenes(unittest.TestCase):
+    setUp, poner, partes = Carpeta.setUp, Carpeta.poner, Carpeta.partes
+
+    def leer(self, *args):
+        a = cli.armar().parse_args(cli.gpu_sola(args))
+        if a.que == "correr":
+            cli.opciones_atras(a)
+        return a
+
+    def test_gpu_antes_del_comando(self):
+        a = self.leer("correr", "--cpus", "2", "--gpu", "python3 x.py", "--traer", "dist")
+        self.assertEqual((a.gpu, a.comando, a.traer, a.cpus), ("si", ["python3 x.py"], ["dist"], 2))
+        a = self.leer("correr", "--gpu", "make", "-j4", "--gpu", "todo")
+        self.assertEqual((a.gpu, a.comando), ("si", ["make", "-j4", "--gpu", "todo"]))
+        a = self.leer("correr", "--gpu", "4G", "python3", "x.py", "--gpu", "cuda:0")
+        self.assertEqual((a.gpu, a.comando), ("4G", ["python3", "x.py", "--gpu", "cuda:0"]))
+        a = self.leer("partir", "--valores", "a,b", "--gpu", "echo {}")
+        self.assertEqual((a.gpu, a.plantilla), ("si", "echo {}"))
+        a = self.leer("blender", "--gpu", "x.blend", "--cuadros", "1-2", "--gpu", "6g")
+        self.assertEqual((a.gpu, a.archivo), ("6g", "x.blend"))
+        self.assertEqual(self.leer("tests", "--gpu", "--", "--gpu", "x").extra[-2:], ["--gpu", "x"])
+
+    def test_avisa_si_una_opcion_quedo_en_el_comando(self):
+        for args, avisa in ((["./build.sh", "--traer", "dist"], True), (["./build.sh", "--en=x"], True), (["--", "x", "--traer", "y"], False),
+                            (["docker", "run", "--cpus", "2"], False), (["./build.sh x", "--traer", "dist"], False)):
+            with contextlib.redirect_stderr(io.StringIO()) as e:
+                self.leer("correr", *args)
+            self.assertEqual("queda como parte del comando" in e.getvalue(), avisa, args)
+
+    def test_ver_de_a_pedazos(self):
+        """Un registro puede tener 8 GB."""
+        with mock.patch.object(config, "DIR_DATOS", self.d / "datos"), mock.patch.object(cli, "salida_directa") as sale, \
+                contextlib.redirect_stderr(io.StringIO()):
+            id_ = base.crear("x", config.Proyecto(self.d))
+            base.poner(id_, estado="lista", codigo=0)
+            base.registro(id_).write_bytes(b"x" * (3 << 20) + b"FIN")
+            cli.main(["ver", str(id_)])
+        pedazos = [x.args[1] for x in sale.call_args_list]
+        self.assertEqual((b"".join(pedazos)[-4:], max(map(len, pedazos))), (b"xFIN", 1 << 20))
+
+    def test_falta_python_alla(self):
+        for error, dice in ((red.Perdida("bash: line 1: exec: python3: not found"), "apt install python3"),
+                            (red.Rechazo("ana@python3: Permission denied (publickey)."), "ssh-copy-id")):
+            with mock.patch.object(red, "medir", side_effect=error), contextlib.redirect_stdout(io.StringIO()) as o:
+                self.assertEqual(cli.probar(B), 1)
+            self.assertEqual([x in o.getvalue() for x in ("apt install python3", "ssh-copy-id")], [dice == x for x in (
+                "apt install python3", "ssh-copy-id")])
+
+
+class ColaCargada(unittest.TestCase):
+    """La cola con muchas tareas, con otros enjambres a la vez y con el config a medio editar."""
+
+    def setUp(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.d = Path(t.name).resolve()
+        self.proy = config.Proyecto(self.d / "p")
+        for donde, que, vale in ((config, "DIR_DATOS", self.d / "datos"), (config, "ARCHIVO", self.d / "config.ini")):
+            p = mock.patch.object(donde, que, vale)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def crear(self, visto=None, **k):
+        id_ = base.crear("x", self.proy, **k)
+        base.poner(id_, visto=time.time() if visto is None else visto)
+        return base.tarea(id_)
+
+    def llenar(self, n, estado, termino=None):
+        with base.abrir(True) as con:
+            con.executemany("INSERT INTO tareas (uid,estado,creada,termino,dueno,dueno_inicio,raiz) VALUES (?,?,?,?,?,?,'/p')",
+                            [("v%d" % i, estado, time.time() - 9999, termino, *base.yo()) for i in range(n)])
+
+    def pasos(self, f):
+        """Cuánto trabaja SQLite: no depende de la carga de la PC."""
+        n = [0]
+
+        def contar():
+            n[0] += 1
+        with base.abrir() as con:
+            con.set_progress_handler(contar, 100)
+            f(con)
+        return n[0]
+
+    def test_las_viejas_no_cuestan(self):
+        self.llenar(5000, "lista", 1.0)
+        medida_ = {"a": {"activos": [{"uid": "v7-1", "cpus": 1, "memoria": 1, "gpu": False}]}}
+        self.assertLess(self.pasos(lambda con: base.reservas(con, medida_)), 10)
+
+    def test_mil_partes_son_un_solo_dueno(self):
+        self.llenar(1000, "espera")
+        t = self.crear()
+        with mock.patch.object(base, "inicio_de", wraps=base.inicio_de) as mirar, base.abrir() as con:
+            base.limpiar_muertas(con)
+            self.assertEqual(mirar.call_count, 1)
+            self.assertEqual([p["uid"] for p in base.en_espera(con, t)], [t["uid"]])
+
+    def test_muertas(self):
+        vivas = [self.crear()["id"], self.crear(con_dueno=False)["id"]]
+        muertas = [self.crear()["id"] for _ in range(3)] + [self.crear(con_dueno=False)["id"]]
+        for i in muertas[:3]:
+            base.poner(i, dueno_inicio="1")
+        base.poner(muertas[3], creada=time.time() - 31)
+        self.assertEqual([f["id"] for f in base.lista(vivas=True)], vivas)
+        self.assertEqual({base.tarea(i)["estado"] for i in muertas}, {"error"})
+
+    def test_no_espera_al_disco(self):
+        with base.abrir(True) as con:
+            self.assertEqual(con.execute("PRAGMA synchronous").fetchone()[0], 1)
+        self.crear()
+        self.assertTrue((self.d / "datos/cola.db-wal").exists(), "volcó todo al cerrar")
+
+    def test_cola_de_antes(self):
+        """Una cola que ya existe se actualiza sola, también si la estrenan varios a la vez."""
+        (self.d / "datos").mkdir()
+        con = sqlite3.connect(self.d / "datos/cola.db")
+        con.executescript("PRAGMA journal_mode=WAL;" + base.ESQUEMA + "PRAGMA user_version=1;"
+                          "INSERT INTO tareas (uid, estado, comando) VALUES ('u', 'lista', 'de antes');"
+                          "INSERT INTO medidas (pc, hora) VALUES ('a', 1);")
+        con.close()
+        with ThreadPoolExecutor(8) as g:
+            self.assertEqual(list(g.map(lambda _: base.tarea(1)["comando"], range(8))), ["de antes"] * 8)
+        with base.abrir() as con:
+            self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0], len(base.PASOS))
+            self.assertEqual(con.execute("SELECT midiendo FROM medidas").fetchone()[0], 0)
+        self.crear()
+
+    def test_solo_cuentan_las_que_piden_lugar(self):
+        self.crear(visto=0)                                     # una parte a la que no le tocó hilo
+        self.crear(visto=time.time() - 60)                      # suspendida con Ctrl-Z
+        adelante, encolada = self.crear(prioridad=1), base.tarea(base.crear("x", self.proy, con_dueno=False))
+        yo, _ = self.crear(), self.crear()
+        with base.abrir() as con:
+            self.assertEqual([p["uid"] for p in base.en_espera(con, yo)], [x["uid"] for x in (adelante, encolada, yo)])
+
+    def test_pc_con_otro_nombre(self):
+        t = self.crear()
+        base.poner(t["id"], estado="corriendo", pc="a", intentos=1)
+        medida_ = {"activos": [{"uid": t["uid"] + "-1", "cpus": 4, "memoria": 1, "gpu": False}]}
+        with base.abrir() as con:
+            self.assertEqual(len(base.reservas(con, {"a": medida_})["a"]), 1)
+            self.assertEqual(len(base.reservas(con, {"notebook": medida_})["notebook"]), 1)
+        self.assertEqual(base.huerfanas(medida_), [], "no hay que cortarla")
+
+    def esperar(self, medida_, id_=None):
+        """Un esperar_lugar() de verdad en otro hilo, con esa medida."""
+        e = ejecutar.Ejecutor(id_ or self.crear(visto=0)["id"], self.proy, avisar=lambda x: avisos.append(x))
+        avisos, salio = [], []
+
+        def correr():
+            try:
+                salio.append(e.esperar_lugar().nombre)
+            except BaseException as error:
+                salio.append(error)
+        p = mock.patch.object(red, "medir", return_value=medida_)
+        p.start()
+        self.addCleanup(p.stop)
+        hilo = threading.Thread(target=correr)
+        hilo.start()
+        self.addCleanup(hilo.join)
+        self.addCleanup(e.cancelar.set)
+        return e, avisos, salio
+
+    def hasta(self, f):
+        fin = time.monotonic() + 60
+        while not f():
+            self.assertLess(time.monotonic(), fin, "no pasó a tiempo")
+            time.sleep(0.05)
+
+    def test_esperar_no_toma_la_cola(self):
+        config.ARCHIVO.write_text("[pc a]\n")
+        ocupa = self.crear(cpus=12)
+        base.poner(ocupa["id"], estado="corriendo", pc="a")
+        with mock.patch.object(reparto, "turno", wraps=reparto.turno) as turno:
+            e, _, salio = self.esperar({**medida(), "activos": []})
+            self.hasta(lambda: turno.call_count > 1)
+            with base.abrir(True):                              # otro la tiene tomada
+                n = turno.call_count
+                self.hasta(lambda: turno.call_count > n + 1)
+            base.poner(ocupa["id"], estado="lista")
+            self.hasta(lambda: salio)
+        self.assertEqual((salio, base.tarea(e.id)["estado"]), (["a"], "copiando"))
+
+    def test_config_a_medio_editar(self):
+        """En pausa, mal escrito o vacío un instante: la que espera sigue esperando, y avisa."""
+        config.ARCHIVO.write_text("[pc a]\nactiva = no\n[pc b]\n")
+        yo = self.crear(visto=0, opciones={"en": "a"})
+        e, avisos, salio = self.esperar({**medida(), "activos": []}, yo["id"])
+        self.hasta(lambda: "pc activar a" in " ".join(avisos))
+        with mock.patch.object(ejecutar, "pcs", wraps=config.pcs) as leer:
+            for texto in ("[pc a]\nmax_cpus = ocho\n[pc b]\n", ""):
+                config.ARCHIVO.write_text(texto)
+                n = leer.call_count
+                self.hasta(lambda: leer.call_count > n + 2)
+                self.assertEqual(salio, [], texto)
+        config.ARCHIVO.write_text("[pc a]\n")
+        self.hasta(lambda: salio)
+        self.assertEqual(salio, ["a"])
+        self.assertEqual(len([x for x in avisos if "ocho" in x]), 1, avisos)
+
+    def test_config_se_lee_una_vez(self):
+        config.ARCHIVO.write_text("[pc a]\n[pc b]\n[pc c]\n")
+        with mock.patch.object(config, "_leer", wraps=config._leer) as leer:
+            self.assertEqual([p.nombre for p in config.pcs()], ["a", "b", "c"])
+        self.assertEqual(leer.call_count, 1)
+
+    def test_mide_una_sola(self):
+        def medir(pc, espera):
+            time.sleep(0.2)
+            return {"host": pc.nombre}
+        with mock.patch.object(red, "medir", side_effect=medir) as m:
+            with ThreadPoolExecutor(8) as g:                    # las partes de un trabajo, con todo por medir
+                list(g.map(lambda _: red.medidas([A, B]), range(8)))
+            self.assertEqual(m.call_count, 2)
+
+            def pasaron(segundos, midiendo):
+                with base.abrir(True) as con:
+                    con.execute("UPDATE medidas SET hora=?, midiendo=?", (time.time() - segundos, midiendo))
+                m.reset_mock()
+                self.assertEqual(red.medidas([A])[0], {"a": {"host": "a"}})
+                return m.call_count
+            self.assertEqual(pasaron(1, 0), 0)
+            self.assertEqual(pasaron(6, 0), 1)
+            self.assertEqual(pasaron(6, 1), 0, "ya la está midiendo otro enjambre")
+            self.assertEqual(pasaron(60, 1), 1, "el que la medía se murió")
+
+    def test_guardar_la_pc_solo_si_sirve(self):
+        def chica(grande, m, r=()):
+            return reparto.turno("chica", [grande, tarea("chica", 1, 100)], [A], {"a": m}, {"a": list(r)}, reparto.PACIENCIA + 5)
+        m = medida(cpus=12, mem=32000, disp=14000)              # 17 GB los usa otro programa
+        self.assertEqual(chica(tarea("g", 4, 20000), m), "a")
+        self.assertIsNone(chica(tarea("g", 4, 20000), m, [tarea("x", 1, 9000, usada=9000)]), "entra cuando termine x")
+        ocupada = medida(gpus=[{**GPU, "libre": 100}])
+        self.assertEqual(chica(tarea("g", 4, gpu=True, gpu_memoria=5000), ocupada), "a")
+        self.assertIsNone(chica(tarea("g", 4, gpu=True, gpu_memoria=5000), ocupada, [tarea("x", 1, gpu=True)]))
+        tests = dict(una_por_pc=True, raiz="/p")
+        self.assertEqual(chica(tarea("t2", 4, grupo="t", **tests), medida(), [tarea("t1", 4, grupo="t", **tests)]), "a")
+
+    def test_dos_veces_los_tests_del_mismo_proyecto(self):
+        def turno(raiz, **k):
+            r = [tarea("x", 1, una_por_pc=True, raiz="/p")]
+            return reparto.turno("1", [tarea("1", 1, raiz=raiz, **k)], [A], {"a": medida()}, {"a": r}, 10)
+        self.assertIsNone(turno("/p", una_por_pc=True))
+        self.assertEqual(turno("/otro", una_por_pc=True), "a")
+        self.assertEqual(turno("/p"), "a")
+        self.assertEqual(base.pedido(self.crear())["raiz"], str(self.proy.raiz))
+
+    def test_no_se_suelta_una_copia_en_uso(self):
+        g, vecino = ejecutar.Grupo(self.proy), ejecutar.Grupo(self.proy)
+        c = g.lugar(A, "1")
+        self.assertIs(g.lugar(A, "2"), c)
+        c["lista"] = True
+        g.dejar(c, "2", perdida=True)
+        self.assertEqual([g.lugar(A, "2")["n"], vecino.lugar(A, "x")["n"]], [1, 2], "la 1 sigue corriendo en la 0")
+        g.dejar(c, "1")
+        self.assertEqual(ejecutar.Grupo(self.proy).lugar(A, "y")["n"], 0, "ya no la usa nadie")
+        g.soltar()
+        self.assertEqual(ejecutar.Grupo(self.proy).lugar(A, "z")["n"], 1)
+        c = vecino.copias["a"]                                  # se perdió copiando: las que esperaban no la usaron
+        vecino.lugar(A, "x2")
+        vecino.dejar(c, "x", perdida=True)
+        self.assertEqual(vecino.lugar(A, "x")["n"], 2)
+
+    def test_cancelar_la_que_espera_que_otra_instale(self):
+        e = ejecutar.Ejecutor(self.crear()["id"], self.proy)
+        c = e.grupo.lugar(A, "1")
+        with c["candado"]:
+            base.poner(e.id, cortar=1)
+            inicio = time.monotonic()
+            self.assertRaises(ejecutar.Cancelada, e._copiar, A, {}, c)
+        self.assertLess(time.monotonic() - inicio, 20)
+
+    def test_encolada_que_arranca_tarde(self):
+        t = self.crear(con_dueno=False)
+        base.poner(t["id"], creada=time.time() - 40)
+        self.assertEqual(base.lista()[0]["estado"], "error")
+        config.ARCHIVO.write_text("[pc a]\n")
+        fin = {"codigo": 0, "motivo": None}
+        with mock.patch.object(red, "medir", return_value={**medida(), "activos": []}), \
+                mock.patch.object(ejecutar.Ejecutor, "_intento", return_value=fin):
+            self.assertEqual(ejecutar.Ejecutor(t["id"], self.proy).correr(), 0)
+        self.assertEqual([base.tarea(t["id"])[k] for k in ("estado", "nota")], ["lista", ""])
+
+    def test_tunel(self):
+        """Con un ssh de mentira: que no se frene si escribe mucho, y que salga si matan a enjambre."""
+        falso = self.d / "ssh"
+        falso.write_text("#!/bin/bash\nsleep 1.5\nhead -c 300000 /dev/zero | tr '\\0' '\\n' >&2\ntouch %s/sigue\n%s\n" % (
+            self.d, 'eval "${@: -1}"'))
+        falso.chmod(0o755)
+        with mock.patch.dict(os.environ, PATH="%s:%s" % (self.d, os.environ["PATH"])):
+            p = ejecutar.Ejecutor(1, self.proy)._tunel(A, [(1, 2)])
+        self.addCleanup(p.stderr.close)
+        self.addCleanup(p.kill)
+        self.hasta((self.d / "sigue").exists)
+        time.sleep(0.3)
+        self.assertIsNone(p.poll())
+        p.stdin.close()                 # lo que pasa al morir enjambre
+        p.wait(30)
+
+    def test_cola_que_no_se_puede_usar(self):
+        for error in (sqlite3.OperationalError("disk I/O error"), sqlite3.OperationalError("database or disk is full")):
+            with mock.patch.object(base, "abrir", side_effect=error), mock.patch("sys.stderr", io.StringIO()) as e:
+                self.assertEqual(cli.main(["cola"]), 2)
+            self.assertIn("lugar en el disco", e.getvalue())
+
+
+class Copia(unittest.TestCase):
+    """Con rsync y bash de verdad. La otra PC es una carpeta, y ssh, un guion que corre todo ahí."""
+
+    def setUp(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.d, self.dichos = Path(t.name).resolve(), []
+        for x in ("casa", "bin", "mi proyecto"):
+            (self.d / x).mkdir()
+        self.programa("ssh", 'while [ "$1" != pc ]; do shift; done; shift; cd "$D/casa"; exec bash -c "$*"')
+        # Arma entornos de mentira. Sin python3-venv los deja a medias, como el de verdad.
+        self.programa("python3", """[ "$1" != -V ] || { cat "$D/version"; exit; }
+[ "$1 $2 $3" = "-m venv --clear" ] || exit 9
+rm -rf "$4"; mkdir -p "$4/bin"; echo armado >> "$D/hechos"; printf '#!/bin/sh' > "$4/bin/python"; chmod +x "$4/bin/python"
+[ -e "$D/con-venv" ] || exit 1
+cat > "$4/bin/pip" <<'X'
+#!/bin/sh
+echo pip >> "$D/hechos"; [ -s "${0%/*}/python" ] && echo hola > "${0%/*}/../paquete"
+X
+chmod +x "$4/bin/pip" """)
+        self.programa("npm", 'echo "npm ${PWD##*/}" >> "$D/hechos"; [ ! -e no-instala ]')
+        (self.d / "version").write_text("Python 3.12.3\n")
+        (self.d / "con-venv").touch()
+        self.pc, self.aca = PC("pc", "pc", tolerancia=10), self.d / "mi proyecto"
+        self.alla = self.d / "casa" / copia.carpeta(self.proy(), 0)
+        for parche in (mock.patch.object(copia, "ssh", lambda pc: [str(self.d / "bin/ssh")]), mock.patch.dict(
+                os.environ, D=str(self.d), PATH="%s:%s" % (self.d / "bin", os.environ["PATH"]))):
+            parche.start()
+            self.addCleanup(parche.stop)
+
+    def programa(self, nombre, texto):
+        (self.d / "bin" / nombre).write_text("#!/bin/bash\n" + texto)
+        (self.d / "bin" / nombre).chmod(0o755)
+
+    def poner(self, ruta, texto=""):
+        (self.aca / ruta).parent.mkdir(parents=True, exist_ok=True)
+        (self.aca / ruta).write_text(texto)
+
+    def en_alla(self, orden):
+        return subprocess.run(["bash", "-c", orden], cwd=str(self.alla), check=True, stdout=subprocess.PIPE, text=True).stdout
+
+    def proy(self, sub=".", **opciones):
+        return config.Proyecto(self.aca, sub, opciones)
+
+    def llevar(self, **k):
+        return copia.llevar(self.pc, self.proy(), 0, avisar=self.dichos.append, **k)
+
+    def traer(self, *rutas, **k):
+        return copia.traer(self.pc, self.proy(), 0, rutas, avisar=self.dichos.append, **k)
+
+    def preparar(self, sub=".", **opciones):
+        """Copia, prepara y devuelve (código, lo que se instaló)."""
+        proy = self.proy(sub, **opciones)
+        copia.llevar(self.pc, proy, 0)
+        (self.d / "hechos").write_text("")
+        r = subprocess.run(["bash", "-c", copia.comando_preparar(proy, copia.preparacion(proy))], cwd=str(self.alla),
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.salida = r.stdout
+        return r.returncode, (self.d / "hechos").read_text().split("\n")[:-1]
+
+    def test_a_la_vista_y_con_su_nombre(self):
+        self.poner("a", "1")
+        self.llevar()
+        self.assertEqual((self.alla.name, self.alla.parent.name), ("mi-proyecto", "c0"))
+        self.assertEqual((self.alla / "a").read_text(), "1")
+        self.assertFalse([x for x in self.alla.relative_to(self.d / "casa").parts if x.startswith(".")])
+        self.assertEqual((self.d / "casa/enjambre-copias").stat().st_mode & 0o777, 0o700)
+
+    def test_el_entorno_se_rehace_si_no_quedo_entero(self):
+        self.poner("requirements.txt", "x")
+        (self.d / "con-venv").unlink()
+        self.assertEqual(self.preparar(), (1, ["armado"]))          # falta python3-venv, o se cortó la luz
+        (self.d / "con-venv").touch()
+        self.assertEqual(self.preparar(), (0, ["armado", "pip"]))
+        self.assertEqual(self.preparar(), (0, []))
+        self.poner("requirements.txt", "x y")                        # un cambio común no empieza de cero
+        self.assertEqual(self.preparar(), (0, ["pip"]))
+        self.en_alla("truncate -s0 ../listo-????????; find .venv -type f -exec truncate -s0 {} +")
+        self.assertEqual(self.preparar(), (0, ["armado", "pip"]))    # se cortó la luz apenas terminó
+        self.assertEqual(self.en_alla("cat .venv/paquete"), "hola\n")
+        (self.d / "version").write_text("Python 3.14.0\n")           # subió de Ubuntu
+        self.assertEqual(self.preparar(), (0, ["armado", "pip"]))
+        self.assertEqual(self.preparar(), (0, []))
+        copia.borrar_copia(self.pc, self.proy(), 0)                  # como dice el mensaje
+        self.assertFalse(self.alla.parent.exists())
+        self.assertEqual(self.preparar(), (0, ["armado", "pip"]))
+
+    def test_lo_que_genero_la_instalacion_sigue_ahi(self):
+        self.poner("de-aca", "original")
+        self.poner("borrado", "1")
+        orden = ("echo x >> ../veces; mkdir -p logs sub/dist datos; echo g > 'sub/dist/con espacio'; echo g > gana; echo g > .env.x;"
+                 " echo tocado > de-aca; echo tocado > borrado; echo pesado > datos/x; ln -s nada enlace")
+        listar = "find . ! -name . | LC_ALL=C sort; cat de-aca gana"
+        k = dict(preparar=orden, excluir="datos", incluir=".env.x")
+        self.assertEqual(self.preparar(**k)[0], 0)
+        self.poner("gana", "de acá")
+        (self.aca / "borrado").unlink()
+        self.assertEqual(self.preparar(**k)[0], 0)
+        quedo = self.en_alla(listar)
+        self.assertEqual(quedo.split("\n"), ["./.env.x", "./datos", "./datos/x", "./de-aca", "./enlace", "./gana", "./logs", "./sub",
+                                              "./sub/dist", "./sub/dist/con espacio", "originalde acá"])
+        self.assertEqual(self.preparar(**k)[0], 0)
+        self.assertEqual((self.en_alla(listar), self.en_alla("cat ../veces")), (quedo, "x\n"))
+        self.assertNotIn("datos", self.en_alla("tar -tf ../listo-*.tar"))      # no se borra: guardarlo sería tenerlo dos veces
+
+    def test_preparar_que_falla(self):
+        self.assertEqual(self.preparar(preparar="cd /; echo ROTO; exit 7"), (7, []))
+        self.assertIn("ROTO", self.salida)
+        self.assertEqual(self.preparar(preparar="exit 7")[0], 7)
+
+    def test_una_vecina_que_no_instala_no_molesta(self):
+        for x in ("client", "server", "apps/api"):
+            self.poner(x + "/package-lock.json", "{}")
+        self.poner("client/no-instala")
+        self.assertEqual(self.preparar(), (1, ["npm client"]))
+        self.assertEqual(self.preparar("server"), (0, ["npm server"]))
+        self.assertEqual(self.preparar("apps/api"), (0, ["npm api"]))
+        self.assertEqual(self.preparar("server"), (0, []))
+        (self.aca / "client/no-instala").unlink()
+        self.assertEqual(self.preparar(), (0, ["npm client"]))
+        self.poner("server/requirements/base.txt")                   # "preparar" es uno solo: igual desde cualquier lado
+        self.assertEqual(self.preparar(preparar="npm x"), (0, ["npm mi-proyecto"]))
+        self.assertEqual(self.preparar("server", preparar="npm x"), (0, []))
+
+    def test_que_instala(self):
+        self.poner("pyproject.toml", '[project]\nname = "x"\n[project.optional-dependencies]\ntest = [\n  "a",\n]\ndocs = ["b"]\n'
+                   '[dependency-groups]\ndev = ["c"]\n[tool.x]\ntests = 1\n')
+        self.assertIn("pip install -q --disable-pip-version-check -e '.[test]' --group dev pytest", copia.preparacion(self.proy())[0][1])
+        self.poner("pyproject.toml", "[tool.ruff]\nline-length = 100\n")
+        self.assertEqual(copia.preparacion(self.proy()), [])
+        self.poner("requirements/tests.txt", "a")
+        self.poner("requirements/requirements.txt", "a")
+        (carpeta, comando, _), = copia.preparacion(self.proy())
+        self.assertEqual(carpeta, ".")
+        self.assertIn("-r requirements/requirements.txt -r requirements/tests.txt", comando)
+        self.poner("web/package.json", "{}")
+        for pide, lock, texto, espero in (
+                ("", "yarn.lock", "# yarn lockfile v1\n", "-p yarn -c 'yarn install --frozen-lockfile"),
+                ("yarn@1.22.19", "yarn.lock", "# yarn lockfile v1\n", "-p yarn@1.22.19 -c 'yarn install --frozen-lockfile"),
+                ("yarn@4.17.1+sha512.ab", "yarn.lock", "\n__metadata:\n  version: 8\n",
+                 "-p @yarnpkg/cli-dist@4.17.1 -c 'yarn install --immutable"),
+                ("pnpm@9.1.0", "pnpm-lock.yaml", "", "-p pnpm@9.1.0 -c 'pnpm install --frozen-lockfile")):
+            self.poner("web/" + lock, texto)
+            self.poner("web/package.json", json.dumps({"packageManager": pide}))
+            self.assertIn("npx --yes " + espero, copia.preparacion(self.proy())[1][1])
+
+    def test_traer_cada_uno_a_su_lugar(self):
+        self.poner("paquetes/c/x")
+        self.llevar()
+        self.en_alla("for p in a b; do mkdir -p paquetes/$p/dist; echo $p > paquetes/$p/dist/i; done; "
+                     "mkdir -p .git/hooks; echo MALO > .git/hooks/pre")
+        self.assertEqual(self.traer("./paquetes/*/dist/", "nada/*", "*/hooks"), ["nada/*", "*/hooks"])
+        self.assertEqual([(self.aca / "paquetes" / p / "dist/i").read_text() for p in "ab"], ["a\n", "b\n"])
+        self.assertEqual(sorted(os.listdir(str(self.aca))), ["paquetes"])
+        self.assertEqual(copia.juntar(self.proy(), ["paquetes/*/dist", "nada", "."], self.aca / "enjambre-resultados/1"), ["nada"])
+        self.assertEqual((self.aca / "enjambre-resultados/1/paquetes/b/dist/i").read_text(), "b\n")
+        self.assertFalse((self.aca / "enjambre-resultados/1/enjambre-resultados").exists())
+        # Ni con un comodín se sale por un enlace, aunque apunte a algo que no existe.
+        for destino in (self.d, self.d / "no-existe"):
+            (self.aca / "paquetes/z").symlink_to(destino)
+            self.assertRaises(Error, self.traer, "paquetes/*/dist")
+            (self.aca / "paquetes/z").unlink()
+
+    def test_traer_no_pisa_lo_mas_nuevo(self):
+        self.poner("sal/1", "vieja")
+        self.poner("sal/2", "vieja")
+        for x in "12":
+            os.utime(str(self.aca / "sal" / x), (1e9, 1e9))
+        self.llevar()
+        self.en_alla("echo nueva > sal/1")
+        self.poner("sal/2", "de otra parte")
+        self.assertEqual(self.traer("sal"), [])
+        self.assertEqual([(self.aca / "sal" / x).read_text() for x in "12"], ["nueva\n", "de otra parte"])
+        self.assertEqual(self.dichos, [])
+        self.programa("date", "echo rsync-hora:1000")                # el reloj de allá atrasa
+        self.traer("sal")
+        self.assertIn("el reloj de pc", self.dichos[0])
+
+    def test_dos_cambios_en_el_mismo_segundo(self):
+        for texto, hora in (("1", 10 ** 18 + 10 ** 8), ("2", 10 ** 18 + 9 * 10 ** 8)):
+            self.poner("a", texto)
+            os.utime(str(self.aca / "a"), ns=(hora, hora))
+            self.llevar()
+            self.assertEqual((self.alla / "a").read_text(), texto)
+
+    def test_dice_lo_que_viajo(self):
+        datos = os.urandom(3000000)
+        (self.aca / "a").write_bytes(datos)
+        self.assertGreaterEqual(self.llevar(), 3000000)
+        (self.aca / "a").write_bytes(datos[:-9] + b"x" * 9)
+        self.assertLess(self.llevar(), 100000)
+
+    def test_lo_que_no_es_un_corte(self):
+        """Aunque rsync salga con 12, como en un corte."""
+        for dice, espero in (("bash: line 1: rsync: command not found", "falta rsync"),
+                             ("mkdir: cannot create directory ‘enjambre-copias’: No space left on device", "lugar")):
+            self.programa("ssh", "echo '%s' >&2; exit 12" % dice)
+            with self.assertRaisesRegex(red.SinLugar, espero):
+                self.llevar()
+        self.assertEqual(self.dichos, [])
+
+    def test_se_rehace_justo_mientras_se_copia(self):
+        self.poner("a", "1")
+        falla = 'n=$(cat "$D/n" 2>/dev/null); echo $((n+1)) > "$D/n"; [ ${n:-0} -ge %d ] || {{ echo "rsync: read errors mapping ' \
+                '\\"$D/mi proyecto/a\\": No data available (61)" >&2; exit 23; }}\nexec /usr/bin/rsync "$@"'
+        for veces, aviso in ((1, []), (2, ["cambiaba mientras lo copiaba, y allá puede faltar o quedar viejo: a"])):
+            self.programa("rsync", falla.replace("{{", "{").replace("}}", "}") % veces)
+            (self.d / "n").write_text("0")
+            self.llevar()
+            self.assertEqual(self.dichos, aviso)
+
+    def test_al_irse_no_queda_copiando(self):
+        """Con dos Ctrl-C, KeyboardInterrupt sale de cualquier lado; con --vivo, copia un hilo suelto."""
+        self.programa("rsync", 'echo $$ > "$D/pid"; exec sleep 60')
+
+        def cortar():
+            if (self.d / "pid").exists() and (self.d / "pid").read_text():
+                raise KeyboardInterrupt
+        self.assertRaises(KeyboardInterrupt, self.llevar, cortar=cortar)
+        hilo = "import threading,time,os\nfrom enjambre import config,copia\ncopia.ssh = lambda pc: ['x']\n" \
+               "threading.Thread(target=copia.llevar,daemon=True,args=(config.PC('pc','pc'),config.Proyecto(config.Path(%r)),0)).start()\n" \
+               "while not (os.path.exists(%r) and open(%r).read()): time.sleep(.05)" % (str(self.aca), *[str(self.d / "pid2")] * 2)
+        pid = int((self.d / "pid").read_text())
+        self.programa("rsync", 'echo $$ > "$D/pid2"; exec sleep 60')
+        subprocess.run([sys.executable, "-c", hilo], cwd=str(Path(__file__).parents[1]), check=True)
+        fin = time.time() + 10
+        while time.time() < fin and any(base.inicio_de(p) for p in (pid, int((self.d / "pid2").read_text()))):
+            time.sleep(0.05)
+        self.assertEqual([base.inicio_de(p) for p in (pid, int((self.d / "pid2").read_text()))], ["", ""])
+
+    def test_compose_no_se_mezcla(self):
+        t = {"id": 1, "uid": "u", "intentos": 1, "cpus": 1, "memoria": 1, "gpu": 0, "opciones": {}}
+        nombres = []
+        for carpeta in ("Mi.Tienda", "_blog", "ñ"):
+            e = Ejecutor(1, config.Proyecto(self.d / carpeta))
+            e._c = {"n": 0}
+            nombres.append(e._spec(t, self.pc, "x", "y")["env"]["COMPOSE_PROJECT_NAME"])
+            self.assertRegex(nombres[-1], r"^[a-z0-9][a-z0-9_-]*-c0$")
+            e._c = None
+            self.assertNotIn("COMPOSE_PROJECT_NAME", e._spec(t, self.pc, "x", "y")["env"])
+        self.assertEqual(len(set(nombres)), 3)
+
+
+def vivo(pid):
+    return bool(agente.inicio_de(int(pid)))
+
+
+def hasta(f, que, limite=30):
+    fin = time.monotonic() + limite
+    while time.monotonic() < fin:
+        if f():
+            return
+        time.sleep(0.02)
+    raise AssertionError("no pasó a tiempo: " + que)
+
+
+class Conexion:
+    """Una conexión con la parte de allá, que habla como red.py pero cuando uno quiere."""
+
+    def __init__(self, casa, cmd, antes="", **tarea):
+        self.p = subprocess.Popen([sys.executable, "-I", "-c", antes + red.ARRANQUE, "correr"], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={**os.environ, "HOME": str(casa)})
+        self.mandar(red._sobre() + json.dumps({"uid": "x-1", "dir": "", "cmd": cmd, "nueva": True, **tarea}).encode() + b"\n")
+        self.datos, self.cuando = b"", 0
+        threading.Thread(target=self._leer, daemon=True).start()
+        hasta(lambda: self.datos or self.p.poll() is not None, "contestar")
+
+    def _leer(self):
+        for d in iter(lambda: self.p.stdout.read1(65536), b""):
+            self.cuando = time.monotonic()
+            self.datos += d
+
+    def mandar(self, texto):
+        try:
+            self.p.stdin.write(texto)
+            self.p.stdin.flush()
+        except OSError:
+            pass
+
+    def latir(self):
+        self.mandar(b"%d %f %f\n" % (len(self.datos), self.cuando, time.monotonic()))
+
+    def tramas(self, tipo):
+        d, salida = self.datos[len(agente.MAGIA):], []
+        while len(d) >= 5 and len(d) >= 5 + struct.unpack(">I", d[1:5])[0]:
+            n = 5 + struct.unpack(">I", d[1:5])[0]
+            salida += [d[5:n]] if d[:1] == tipo else []
+            d = d[n:]
+        return salida
+
+    def fin(self):
+        hasta(lambda: self.tramas(b"f") or self.p.poll() is not None, "terminar")
+        time.sleep(0.05)
+        return json.loads(self.tramas(b"f")[0]) if self.tramas(b"f") else self.p.returncode
+
+    def cerrar(self):
+        self.p.kill()
+        self.p.wait()
+        self.p.stdin.close()
+
+
+class Agente(unittest.TestCase):
+    def setUp(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)          # sin su carpeta, además, se corta lo que haya quedado
+        self.d = Path(t.name).resolve()
+
+    def entrar(self, cmd="", **k):
+        c = Conexion(self.d, cmd, **k)
+        self.addCleanup(c.p.stdout.close)
+        self.addCleanup(c.cerrar)
+        return c
+
+    def leer(self, nombre):
+        f = self.d / nombre
+        hasta(lambda: f.exists() and f.read_text().endswith("\n"), nombre)
+        return f.read_text().split()
+
+    def test_no_queda_nada_suelto_y_corre_como_siempre(self):
+        """Lo que se suelta solo, un proceso con un nombre cortado al medio, y las señales."""
+        shutil.copy("/bin/sleep", self.d / ("a" * 14 + "ñ"))
+        c = self.entrar("trap 'echo HUP' HUP; kill -HUP $$; cat /proc/$PPID/comm; ./a*ñ 300 & (setsid sh -c '"
+                        "echo $$ > suelto; exec sleep 300' >/dev/null 2>&1 &); until [ -s suelto ]; do sleep 0.1; done; sleep 0.1")
+        c.latir()
+        self.assertEqual((c.fin()["codigo"], b"".join(c.tramas(b"o"))), (0, b"HUP\nenjambre\n"))
+        self.assertFalse(vivo(self.leer("suelto")[0]))
+
+    def test_corre_una_sola_vez(self):
+        """Un pedido o un latido que llegan tarde no la lanzan de nuevo, y si otra conexión la está lanzando no se pierde."""
+        cmd = "echo x >> veces"
+        tarde, muda = self.entrar(cmd), self.entrar(cmd)
+        time.sleep(0.5)
+        self.assertFalse((self.d / "veces").exists(), "arrancó sin saber si alguien la espera")
+        muda.cerrar()
+        c = self.entrar(cmd)            # la carpeta ya está
+        c.latir()
+        self.assertEqual(c.fin()["codigo"], 0)
+        c.mandar(b"listo\n")
+        c.p.wait(20)
+        tarde.latir()
+        self.entrar(cmd)                # otro pedido viejo
+        time.sleep(1)
+        self.assertEqual(self.leer("veces"), ["x"])
+
+    def test_un_latido_atrasado_no_la_mantiene_viva(self):
+        c = self.entrar("echo $$ > pid; exec sleep 300", corte=2)
+        c.latir()
+        pid, n, cuando = self.leer("pid")[0], len(c.datos), c.cuando
+        fin = time.monotonic() + 3
+        while time.monotonic() < fin:       # no recibe nada nuevo porque se frenó la pantalla (less), pero está
+            viejo = b"%d %f %f\n" % (n, cuando, time.monotonic())
+            c.mandar(viejo)
+            time.sleep(0.1)
+        self.assertTrue(vivo(pid))
+        c.latir()
+        c.mandar(b"%d %f %f\n" % (n, cuando - 60, time.monotonic()))        # los dos se cruzaron
+        hasta(lambda: c.mandar(viejo) or not vivo(pid), "que se corte", 15)
+        self.assertEqual(c.fin()["motivo"], "sin contacto")
+
+    def test_se_durmio_la_pc(self):
+        """La propia: sigue, porque también se durmió el que manda. Otra: la corta apenas despierta."""
+        reloj = "import os,time;r=time.clock_gettime;time.clock_gettime=lambda c:r(c)+100*os.path.exists(%r)\n"
+        for local in (True, False):
+            with self.subTest(local=local):
+                (self.d / "seguir").unlink(missing_ok=True)
+                c = self.entrar("trap '' TERM; echo $$ > pid%d; until [ -e seguir ]; do sleep 0.1; done" % local, uid="d-%d" % local,
+                                local=local, antes=reloj % str(self.d / ("durmio%d" % local)))
+                c.latir()
+                pid = self.leer("pid%d" % local)[0]
+                viejo = b"%d %f %f\n" % (len(c.datos), c.cuando, time.monotonic())
+                (self.d / ("durmio%d" % local)).touch()
+                if not local:
+                    hasta(lambda: c.mandar(viejo) or not vivo(pid), "cortarla de una, sin esperar a que haga caso", 4)
+                time.sleep(1)
+                (self.d / "seguir").touch()
+                self.assertEqual(c.fin()["motivo"], None if local else "sin contacto")
+
+    def test_corte_de_luz_se_lleva_el_final(self):
+        """Queda la marca de que terminó, pero no todo lo que escribió."""
+        for uid, queda in (("un-poco", 1000), ("nada", 0)):
+            with self.subTest(uid):
+                self.entrar("seq 1000", uid=uid).latir()
+                hasta(lambda: list(self.d.glob(".enjambre/tareas/%s/fin*" % uid)), "terminar")
+                os.truncate(self.d / ".enjambre/tareas" / uid / "salida", queda)
+                self.assertEqual(self.entrar(nueva=False, uid=uid).fin(), 3)
+
+    def test_borran_su_carpeta(self):
+        for conectada in (True, False):
+            with self.subTest(conectada=conectada):
+                c = self.entrar("setsid sleep 300 & echo $! $$ > pid; exec sleep 300", corte=60)
+                c.latir()
+                pids = self.leer("pid")
+                if not conectada:
+                    c.cerrar()
+                shutil.rmtree(self.d / ".enjambre")
+                if not conectada:
+                    c = self.entrar(nueva=False)
+                if conectada:
+                    self.assertEqual(c.fin()["motivo"], "sin contacto")
+                else:
+                    self.assertEqual(c.fin(), 3)
+                hasta(lambda: not any(map(vivo, pids)), "que se corte", 5)
+                (self.d / "pid").unlink()
+
+    def test_mueren_el_que_la_maneja_y_el_que_manda(self):
+        c = self.entrar("setsid sleep 300 & echo $PPID $! $$ > pid; exec sleep 300")
+        c.latir()
+        maneja, *pids = self.leer("pid")
+        c.cerrar()
+        with mock.patch.multiple(agente, ACTIVOS=str(self.d / ".enjambre/activos"), TAREAS=str(self.d / ".enjambre/tareas")):
+            self.assertEqual([(a["uid"], a["usada"] > 0) for a in agente.activos()], [("x-1", True)])
+            os.kill(int(maneja), signal.SIGKILL)
+            hasta(lambda: not vivo(maneja), "morir")
+            self.assertTrue(all(map(vivo, pids)))
+            self.assertEqual(agente.activos(), [])
+        self.assertFalse(any(map(vivo, pids)))
+
+    def test_tras_un_reinicio_no_toca_lo_ajeno(self):
+        """Los números de antes del reinicio pueden ser ahora de otra sesión de la misma persona."""
+        ajeno = subprocess.Popen(["sleep", "300"], start_new_session=True)
+        self.addCleanup(ajeno.wait)
+        self.addCleanup(ajeno.kill)
+        d = self.d / ".enjambre/tareas/x-1"
+        d.mkdir(parents=True)
+        for nombre in ("salida", "contacto", "quien", "hijo"):
+            (d / nombre).write_text("%d 1" % ajeno.pid if nombre in ("quien", "hijo") else "")
+        self.assertEqual(self.entrar(nueva=False).fin(), 3)
+        self.assertIsNone(ajeno.poll())
+
+    def test_se_llena_el_disco_al_arrancar(self):
+        """No importa en qué momento: no puede quedar corriendo sin que nadie la maneje."""
+        lleno = ("import os;mover=os.rename;van=[]\ndef f(*a):\n van.append(1)\n if len(van)==%d: raise OSError(28,'lleno')\n"
+                 " mover(*a)\nos.rename=f\n")
+        for vez in (1, 2, 3):
+            with self.subTest(vez):
+                c = self.entrar("echo $$ > pid; sleep 1; exec sleep 2", antes=lleno % vez, uid="l-%d" % vez)
+                c.latir()
+                fin = c.fin()
+                self.assertIn(fin if isinstance(fin, int) else fin["codigo"], (4, 0))
+                if (self.d / "pid").exists():
+                    self.assertFalse(vivo(self.leer("pid")[0]))
+                    (self.d / "pid").unlink()
+
+    def test_no_se_la_da_por_perdida_si_puede_estar_corriendo(self):
+        """Volver a entrar puede fallar de cualquier forma: hasta la tolerancia, no va a otra PC."""
+        def sesion(pc, tarea, e, *a):
+            e["entro"] = entro
+            return 255, "Host key verification failed."
+        for entro in (True, False):
+            inicio = time.monotonic()
+            with mock.patch.object(red, "_sesion", sesion), self.assertRaises(red.Perdida):
+                red.correr(PC("a", "a", tolerancia=1), {"uid": "x"}, None)
+            self.assertEqual(time.monotonic() - inicio > 1, entro)
+
+    def test_matan_la_parte_conectada_de_esta_pc(self):
+        """Un «pkill python3» de la propia tarea: vuelve a entrar y sigue."""
+        with mock.patch.dict(os.environ, HOME=str(self.d)), warnings.catch_warnings():
+            warnings.simplefilter("ignore", ResourceWarning)
+            salida = []
+            fin = red.correr(PC("aca"), {"uid": "x-1", "dir": "", "cmd": "echo UNO; ps -o pid= --ppid %d | xargs kill -9; sleep 1; "
+                                         "echo DOS" % os.getpid()}, lambda canal, datos: salida.append(datos))
+        self.assertEqual((fin["codigo"], b"".join(salida)), (0, b"UNO\nDOS\n"))
+
+
+class Memoria(unittest.TestCase):
+    def test_cuenta_lo_que_usa_de_verdad(self):
+        """Lo reservado y todavía sin usar no está libre, sea de esta cola o de otra PC. Y lo que usa se
+        toma de la misma medida que lo disponible: lo último que avisó la tarea puede ser más nuevo."""
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(config, "DIR_DATOS", Path(d)):
+            id_ = base.crear("x", config.Proyecto(Path(d)), memoria=1500)
+            base.poner(id_, estado="corriendo", pc="a", intentos=1, usada=1500)
+            for uid in (base.uid_alla(base.tarea(id_)), "ajena-1"):
+                for usada, libre in ((0, 1300), (1500, 2800)):
+                    m = medida(disp=2800)
+                    m["activos"] = [{"uid": uid, "cpus": 1, "memoria": 1500, "usada": usada, "gpu": False}]
+                    if uid == "ajena-1":
+                        base.poner(id_, estado="lista", termino=time.time())
+                    with base.abrir() as con:
+                        r = base.reservas(con, {"a": m})["a"]
+                    self.assertEqual(reparto.capacidad(PC("a", "a", dejar_memoria=0), m, r)["memoria"], libre, uid)
 
 
 if __name__ == "__main__":

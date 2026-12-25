@@ -5,7 +5,7 @@ import os
 import sqlite3
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 from . import config
 from .agente import inicio_de
@@ -26,18 +26,43 @@ CREATE TABLE IF NOT EXISTS medidas (pc TEXT PRIMARY KEY, hora REAL, datos TEXT, 
 CREATE TABLE IF NOT EXISTS copias (pc TEXT, clave TEXT, n INTEGER, de TEXT, dueno INTEGER,
   dueno_inicio TEXT, PRIMARY KEY (pc, clave, n));
 """
+# Cada uno lleva la cola a la versión siguiente: la que ya existe se actualiza sola.
+PASOS = (ESQUEMA, """
+ALTER TABLE tareas ADD COLUMN visto REAL DEFAULT 0;
+ALTER TABLE medidas ADD COLUMN midiendo INTEGER DEFAULT 0;
+""")
+PIDIENDO = 30       # s: la que hace más que no pide lugar no frena a las de atrás
+_quietas = {}
+
+
+def _conectar(ruta):
+    con = sqlite3.connect(ruta, timeout=30, isolation_level=None)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA synchronous=NORMAL")    # con WAL no se rompe nada, y no espera al disco en cada cambio
+    if _version(con) < len(PASOS):
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("BEGIN IMMEDIATE")
+        for paso in PASOS[_version(con):]:      # otra vez: la pudo actualizar otro proceso recién
+            for orden in paso.split(";"):
+                con.execute(orden)
+        con.execute("PRAGMA user_version=%d" % len(PASOS))
+        con.execute("COMMIT")
+    return con
+
+
+def _version(con):
+    return con.execute("PRAGMA user_version").fetchone()[0]
 
 
 @contextmanager
 def abrir(escribir=False):
     config.DIR_DATOS.mkdir(parents=True, exist_ok=True)
     os.chmod(config.DIR_DATOS, 0o700)       # los comandos y registros son privados
-    con = sqlite3.connect(config.DIR_DATOS / "cola.db", timeout=30, isolation_level=None)
-    con.row_factory = sqlite3.Row
+    ruta = config.DIR_DATOS / "cola.db"
+    con = _conectar(ruta)
+    if ruta not in _quietas:        # al cerrarse la última, SQLite vuelca todo al disco: que quede una
+        _quietas[ruta] = _conectar(ruta)
     try:
-        if con.execute("PRAGMA user_version").fetchone()[0] < 1:
-            con.execute("PRAGMA journal_mode=WAL")
-            con.executescript(ESQUEMA + "PRAGMA user_version=1;")
         if escribir:
             con.execute("BEGIN IMMEDIATE")
         yield con
@@ -62,15 +87,16 @@ def _vivo(fila):
 
 
 def crear(comando, proy, *, etiqueta="", grupo=None, cpus=4, memoria=2048, gpu=False,
-          prioridad=0, opciones=None, con_dueno=True):
+          prioridad=0, opciones=None, con_dueno=True, con=None):
     uid = uuid.uuid4().hex[:16]
     dueno, inicio = yo() if con_dueno else (None, None)
-    with abrir(True) as con:
+    with nullcontext(con) if con else abrir(True) as con:
         cur = con.execute(
             "INSERT INTO tareas (uid,grupo,etiqueta,comando,raiz,subcarpeta,cpus,memoria,gpu,prioridad,"
-            "creada,dueno,dueno_inicio,opciones) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "creada,dueno,dueno_inicio,visto,opciones) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (uid, grupo or uid, etiqueta, comando, str(proy.raiz), proy.subcarpeta, cpus, memoria,
-             int(gpu), prioridad, time.time(), dueno, inicio, json.dumps(opciones or {})))
+             int(gpu), prioridad, time.time(), dueno, inicio, 0 if con_dueno else time.time(),
+             json.dumps(opciones or {})))
         return cur.lastrowid
 
 
@@ -91,14 +117,19 @@ def poner(id_, **campos):
 
 
 def limpiar_muertas(con):
-    marcas = ",".join("?" * len(VIVAS))
-    for f in con.execute("SELECT * FROM tareas WHERE estado IN (%s)" % marcas, VIVAS).fetchall():
-        if not _vivo(f):
-            con.execute("UPDATE tareas SET estado='error', termino=?, nota=? WHERE id=?",
-                        (time.time(), "se cortó el enjambre que la manejaba", f["id"]))
+    """No hace falta abrir(True): solo escribe si encuentra alguna."""
+    vivas, ahora = "estado IN ('%s')" % "','".join(VIVAS), time.time()
+    # Por dueño y no por tarea: un trabajo en miles de partes tiene uno solo.
+    for d in con.execute("SELECT dueno, dueno_inicio, min(creada) AS creada FROM tareas WHERE %s "
+                         "GROUP BY dueno, dueno_inicio" % vivas).fetchall():
+        if not _vivo(d):
+            con.execute("UPDATE tareas SET estado='error', termino=?, nota=? WHERE %s AND dueno IS ? "
+                        "AND dueno_inicio IS ? AND (dueno NOTNULL OR creada < ?)" % vivas,
+                        (ahora, "se cortó el enjambre que la manejaba", d["dueno"], d["dueno_inicio"], ahora - 30))
     for f in con.execute("SELECT * FROM copias").fetchall():
         if inicio_de(f["dueno"]) != f["dueno_inicio"]:
-            con.execute("DELETE FROM copias WHERE pc=? AND clave=? AND n=?", (f["pc"], f["clave"], f["n"]))
+            con.execute("DELETE FROM copias WHERE pc=? AND clave=? AND n=? AND dueno=? AND dueno_inicio=?",
+                        (f["pc"], f["clave"], f["n"], f["dueno"], f["dueno_inicio"]))
 
 
 def pedido(f):
@@ -106,31 +137,41 @@ def pedido(f):
     o = json.loads(f["opciones"]) if isinstance(f["opciones"], str) else f["opciones"]
     return {"uid": f["uid"], "grupo": f["grupo"], "cpus": f["cpus"], "memoria": f["memoria"],
             "gpu": bool(f["gpu"]), "gpu_memoria": o.get("gpu_memoria", 0), "en": o.get("en"),
-            "excluir": o.get("excluir", []), "una_por_pc": o.get("una_por_pc"),
+            "excluir": o.get("excluir", []), "una_por_pc": o.get("una_por_pc"), "raiz": f["raiz"],
             "creada": f["creada"], "usada": f["usada"]}
 
 
-def en_espera(con):
+def en_espera(con, t):
+    """La tarea `t` y las que van antes, si están pidiendo lugar: ni una parte a la que todavía
+    no le tocó ni una suspendida con Ctrl-Z lo van a tomar, y frenarían a las demás."""
     return [pedido(f) for f in con.execute(
-        "SELECT * FROM tareas WHERE estado='espera' ORDER BY prioridad DESC, id")]
+        "SELECT * FROM tareas WHERE estado='espera' AND visto > ? AND (prioridad > ? OR (prioridad = ? AND id <= ?)) "
+        "ORDER BY prioridad DESC, id", (time.time() - PIDIENDO, t["prioridad"], t["prioridad"], t["id"]))]
 
 
 def reservas(con, medidas):
     """Por PC: las tareas de esta cola más las que mandaron otras PCs."""
-    salida, propias = {}, set()
+    salida, propias = {}, {}
     marcas = ",".join("?" * len(ACTIVAS))
     for f in con.execute("SELECT * FROM tareas WHERE estado IN (%s)" % marcas, ACTIVAS):
-        salida.setdefault(f["pc"], []).append(pedido(f))
-        propias.add(f["uid"])
-    # La medida puede ser de hace unos segundos: las propias que ya terminaron bien no cuentan.
-    terminadas = {f["uid"] for f in con.execute(
-        "SELECT uid FROM tareas WHERE estado IN ('lista', 'fallo') AND termino > ?", (time.time() - 60,))}
+        # Lo que usaba cuando se midió lo disponible: con un dato más nuevo, se contaría como libre lo que ya tomó.
+        usada = [a.get("usada", 0) for a in medidas.get(f["pc"], {}).get("activos", [])
+                 if a["uid"] in (uid_alla(f), uid_alla(f, True))]
+        salida.setdefault(f["pc"], []).append({**pedido(f), "usada": sum(usada)})
+        propias[f["uid"]] = f["pc"]
+
+    def terminada(uid):
+        return con.execute("SELECT 1 FROM tareas WHERE uid=? AND estado IN ('lista', 'fallo') AND termino > ?",
+                           (uid, time.time() - 60)).fetchone()
     for nombre, m in medidas.items():
         for a in m.get("activos", []):
-            if a["uid"].split("-")[0] not in propias | terminadas:
+            uid = a["uid"].split("-")[0]
+            # Con otro nombre: a esa PC se lo cambiaron. Y la medida puede ser de hace unos segundos:
+            # las propias que ya terminaron bien no cuentan.
+            if propias.get(uid) != nombre and not terminada(uid):
                 salida.setdefault(nombre, []).append(
                     {"uid": a["uid"], "cpus": a["cpus"], "memoria": a["memoria"], "gpu": a["gpu"],
-                     "usada": a["memoria"]})
+                     "usada": a.get("usada", 0)})
     return salida
 
 
@@ -147,14 +188,14 @@ def hubo_cortes(segundos):
             "OR (intentos > 1 AND (termino IS NULL OR termino > ?))", (time.time() - segundos,) * 2).fetchone())
 
 
-def huerfanas(pc, medida):
-    """Tareas de esta cola que siguen corriendo en esa PC sin que nadie las espere, porque
+def huerfanas(medida):
+    """Tareas de esta cola que siguen corriendo en la PC de esa medida sin que nadie las espere, porque
     se cancelaron o se dieron por perdidas durante un corte."""
     salida = []
     with abrir() as con:
         for a in (medida or {}).get("activos", []):
             f = con.execute("SELECT * FROM tareas WHERE uid=?", (a["uid"].split("-")[0],)).fetchone()
-            if f and not (f["estado"] in ACTIVAS and f["pc"] == pc and a["uid"] in (uid_alla(f), uid_alla(f, True))):
+            if f and not (f["estado"] in ACTIVAS and a["uid"] in (uid_alla(f), uid_alla(f, True))):
                 salida.append(a["uid"])
     return salida
 
@@ -176,7 +217,7 @@ def soltar_copia(pc, clave, n):
 
 
 def lista(limite=30, vivas=False):
-    with abrir(True) as con:
+    with abrir() as con:
         limpiar_muertas(con)
         if vivas:
             q = "SELECT * FROM tareas WHERE estado IN (%s) ORDER BY id" % ",".join("?" * len(VIVAS))

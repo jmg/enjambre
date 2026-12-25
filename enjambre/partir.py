@@ -1,4 +1,6 @@
 """Un trabajo grande en partes, cada una en la PC que tenga lugar."""
+import hashlib
+import inspect
 import json
 import math
 import os
@@ -17,6 +19,7 @@ from .ejecutar import Ejecutor, Grupo
 A_LA_VEZ = 24
 MUCHAS = 5000
 GUARDAR = 1 << 20       # lo último de cada parte, para mostrarlo si falla
+LINEA = 1 << 17         # una línea más larga se muestra en pedazos
 
 
 def rellenar(comando, **valores):
@@ -91,14 +94,84 @@ def _archivos(raiz, patron):
     return sorted(salida)
 
 
-def repartir_por_peso(archivos, partes):
-    """Grupos de tamaño parecido, por el peso en bytes de cada archivo."""
-    grupos = [[0, []] for _ in range(partes)]
-    for a in sorted(archivos, key=lambda x: (-x.stat().st_size, str(x))):
-        g = min(grupos, key=lambda x: x[0])
-        g[0] += a.stat().st_size + 1
-        g[1].append(a)
-    return [sorted(g[1]) for g in grupos if g[1]]
+NINGUNO = "Esta parte no corrió ningún test"
+
+
+def huella(semilla, ruta):
+    return int.from_bytes(hashlib.sha256(b"%d %s" % (semilla, os.fsencode(ruta))).digest()[:2], "big")
+
+
+# pytest junta los tests como siempre (testpaths, python_files, doctests) y cada parte deja los suyos. De quién es
+# un archivo sale solo de su ruta: si una PC junta menos que otra, igual no queda ninguno sin correr.
+PYTEST = """import atexit, bisect, functools, hashlib, os, re
+import pytest
+
+%s
+parte, semilla, *cortes = map(int, os.environ["ENJAMBRE_PARTE"].split(","))
+aca = os.getcwd()
+
+@functools.lru_cache(None)
+def mio(ruta):
+    ruta = re.split("(?:site|dist)-packages/", os.path.relpath(ruta, aca))[-1]
+    return bisect.bisect_left(cortes, huella(semilla, ruta)) == parte
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(config, items):
+    mios, ajenos = [], []
+    for x in items:
+        (mios if mio(str(getattr(x, "path", None) or x.fspath)) else ajenos).append(x)
+    items[:] = mios
+    if ajenos:
+        config.hook.pytest_deselected(items=ajenos)
+
+@pytest.hookimpl(trylast=True)
+def pytest_sessionfinish(session, exitstatus):
+    if exitstatus == 5 and not hasattr(session.config, "workerinput"):
+        session.exitstatus = 0
+        atexit.register(print, "%s")
+""" % (inspect.getsource(huella), NINGUNO)
+CON_PYTEST = ("d=$(mktemp -d) && trap 'rm -rf \"$d\"' EXIT && printf %%s %s > \"$d/enjambre_parte.py\" || exit\n"
+              'export PYTHONPATH="$d${PYTHONPATH:+:$PYTHONPATH}"\n' % shlex.quote(PYTEST))
+
+
+def cortes(archivos, partes):
+    """[(ruta, peso)] a [semilla, *dónde cortar la lista ordenada por huella()]. Prueba varias semillas y se queda con
+    la que deja más liviana a la parte más pesada."""
+    total, mejor = sum(p for _, p in archivos), None
+    for semilla in range(1 + 5000 // len(archivos)):
+        orden, salida, cargas = sorted((huella(semilla, a), p) for a, p in archivos), [], [0]
+        for i, (h, peso) in enumerate(orden, 1):
+            cargas[-1] += peso
+            faltan = partes - 1 - len(salida)
+            if faltan and (sum(cargas) * partes >= total * len(cargas) or len(orden) - i <= faltan):
+                salida.append(h)
+                cargas.append(0)
+        if mejor is None or max(cargas) < mejor[0]:
+            mejor = max(cargas), [semilla, *salida]
+    return mejor[1]
+
+
+def _dice(carpeta, patron, *nombres):
+    return any(re.search(patron, x.read_text("utf-8", "replace")) for n in nombres for x in carpeta.glob(n) if x.is_file())
+
+
+PY = "pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg"
+
+
+def sin_minimo(nombre, carpeta, comando):
+    """Saca el mínimo de cobertura, que solo se puede medir en la corrida entera: cada parte cubre lo suyo."""
+    if nombre == "pytest":
+        con = " --cov" in comando or _dice(carpeta, r"addopts\s*=(.|\n(?![\w\[]))*?--cov", *PY)
+        return comando + " --cov-fail-under=0" if con and _dice(carpeta, "cov-fail-under|fail_under", *PY, ".coveragerc") else comando
+    js = "package.json", nombre + ".config.*", "vite.config.*"
+    if "coverage" in comando or _dice(carpeta, r"(collectCoverage|enabled)\W+true", *js):
+        comando = re.sub(r"""\s--(coverageThreshold|coverage\.thresholds\.[\w.]+|test-coverage-\w+)[= ]('[^']*'|"[^"]*"|\S+)""", "", comando)
+        if nombre == "jest" and _dice(carpeta, "coverageThreshold", *js):
+            comando += " --coverageThreshold='{}'"
+        if nombre == "vitest" and _dice(carpeta, r"\bthresholds\b", *js):
+            comando += " --coverage.thresholds.100=false" + "".join(
+                " --coverage.thresholds.%s=0" % x for x in ("lines", "functions", "statements", "branches"))
+    return comando
 
 
 def detectar_tests(carpeta):
@@ -126,37 +199,42 @@ def detectar_tests(carpeta):
             if simple and re.search(r"(^|\s)node\s(.*\s)?--test(\s|$)", s):
                 return "node --test", previo + re.sub(
                     r"(^|\s)node\s", r"\1node --test-shard={parte}/{partes} ", s, count=1), previo + s, n
-            return "npm test", None, "npm test --", n
+            # Create React App se queda mirando los cambios, salvo con CI.
+            cra = any(re.search(r"\b(react-scripts|craco|react-app-rewired)\s+test\b", str(x)) for x in guiones.values())
+            return "npm test", None, "CI=true npm test --" if cra else "npm test --", n
     if (carpeta / "go.mod").exists():
         paquetes = {a.parent for a in _archivos(carpeta, r"_test\.go$")}
         return "go test", ("l=$(go list ./...) || exit 1; p=$(echo \"$l\" | awk 'NR % {partes} == {parte} - 1'); "
-                           "[ -z \"$p\" ] || go test $p"), "go test ./...", sorted(paquetes)
+                           "[ -z \"$p\" ] && echo '" + NINGUNO + "' || go test $p"), "go test ./...", sorted(paquetes)
     if (carpeta / "Cargo.toml").exists():
         return "cargo test", None, "cargo test", []
-    py = _archivos(carpeta, r"^test_.*\.py$|_test\.py$")
-    if py:
-        return "pytest", "pytest", "python3 -m pytest", py
+    py = _archivos(carpeta, r"(?<!conf)test.*\.py$")      # solo para saber cuántas partes: cuáles son lo dice pytest
+    if any(re.search(r"^test_|_test\.py$", x.name) for x in py) or _dice(carpeta, r"\[(tool:)?pytest\]|\[tool\.pytest", *PY):
+        return "pytest", "ENJAMBRE_PARTE={parte} python3 -m pytest -p enjambre_parte", "python3 -m pytest", py
     raise Error("No encontré cómo se corren los tests de %s. Usá: enjambre correr \"tu comando\"." % carpeta)
 
 
-def partes_de_tests(carpeta, partes, extra, util):
+def partes_de_tests(carpeta, partes, extra, util, avisar=lambda texto: None):
     """(nombre, [comandos]). Un solo comando si no conviene o no se puede partir."""
     nombre, molde, entero, archivos = detectar_tests(carpeta)
     extra = "".join(" " + shlex.quote(x) for x in extra)
     partes = min(partes or (util * 2 if util > 1 else 1), max(1, len(archivos)))
     if molde is None or partes < 2:
         return nombre, [(entero + extra) if extra or not entero.endswith(" --") else entero[:-3]]
+    molde, con_minimo = sin_minimo(nombre, carpeta, molde + extra), molde + extra
+    if molde != con_minimo:
+        avisar("el mínimo de cobertura no se controla: cada parte cubre solo lo suyo. Con --partes 1, sí")
     if nombre == "pytest":
-        return nombre, [entero + " " + " ".join(citar(str(a.relative_to(carpeta))) for a in g) + extra
-                        for g in repartir_por_peso(archivos, partes)]
-    return nombre, [rellenar(molde, parte=i, partes=partes) + extra for i in range(1, partes + 1)]
+        donde = "".join(",%d" % x for x in cortes([(str(a.relative_to(carpeta)), a.stat().st_size + 1) for a in archivos], partes))
+        return nombre, [molde.replace("{parte}", str(i) + donde, 1) for i in range(partes)]
+    return nombre, [rellenar(molde, parte=i, partes=partes) for i in range(1, partes + 1)]
 
 
 # ------------------------------------------------------------------ correr un grupo
 
 def correr_grupo(proy, partes, opciones, *, cpus, memoria, gpu, prioridad, todo=False, frenar=False,
-                 separar=None, cancelar=None, decir=print):
-    """partes: [(etiqueta, comando)]. Devuelve el código: 0 si todas salieron bien."""
+                 separar=None, cancelar=None, decir=print, tests=None):
+    """partes: [(etiqueta, comando)]. Devuelve el código: 0 si todas salieron bien. `tests`: con qué corren, si son tests."""
     if len(partes) > MUCHAS:
         raise Error("Son %d partes, y el máximo es %d. Juntá varias en cada una (con --rango: --bloque)." % (
             len(partes), MUCHAS))
@@ -165,27 +243,31 @@ def correr_grupo(proy, partes, opciones, *, cpus, memoria, gpu, prioridad, todo=
     nombre_grupo = "g%x" % time.time_ns()
     ancho = max(len(e) for e, _ in partes)
     tareas = []
-    for i, (etiqueta, comando) in enumerate(partes, 1):
-        o = dict(opciones)
-        if o.get("traer"):
-            o["traer"] = [rellenar(r, parte=i, partes=len(partes)) for r in o["traer"]]
-            if separar:
-                o["traer_a"] = "enjambre-resultados/%s/parte-%d" % (separar, i)
-        tareas.append((base.crear(comando, proy, etiqueta=etiqueta, grupo=nombre_grupo, cpus=cpus,
-                                  memoria=memoria, gpu=gpu, prioridad=prioridad, opciones=o), etiqueta))
+    with base.abrir(True) as con:       # todas de una vez: pueden ser miles
+        for i, (etiqueta, comando) in enumerate(partes, 1):
+            o = dict(opciones)
+            if o.get("traer"):
+                o["traer"] = [rellenar(r, parte=i, partes=len(partes)) for r in o["traer"]]
+                if separar:
+                    o["traer_a"] = "enjambre-resultados/%s/parte-%d" % (separar, i)
+            tareas.append((base.crear(comando, proy, etiqueta=etiqueta, grupo=nombre_grupo, cpus=cpus, memoria=memoria,
+                                      gpu=gpu, prioridad=prioridad, opciones=o, con=con), etiqueta))
     terminadas = []
 
     def una(par):
         id_, etiqueta = par
-        guardado, resto = [], {"o": b"", "e": b""}
+        guardado, resto = bytearray(), {"o": b"", "e": b""}
 
         def mostrar(canal, datos):
             if not todo:
-                guardado.append(datos)
-                while len(guardado) > 1 and sum(map(len, guardado[1:])) > GUARDAR:
-                    del guardado[0]
+                guardado.extend(datos)
+                if len(guardado) > 2 * GUARDAR:
+                    del guardado[:-GUARDAR]
                 return
             *lineas, resto[canal] = (resto[canal] + datos).split(b"\n")
+            if len(resto[canal]) > LINEA:
+                lineas.append(resto[canal])
+                resto[canal] = b""
             with candado:
                 for x in lineas:
                     decir("%s | %s" % (etiqueta.ljust(ancho), x.decode("utf-8", "replace")))
@@ -209,7 +291,7 @@ def correr_grupo(proy, partes, opciones, *, cpus, memoria, gpu, prioridad, todo=
                 t["pc"] or "-", (t["termino"] or 0) - (t["empezo"] or t["termino"] or 0),
                 len(terminadas), len(partes)))
             if codigo and t["estado"] != "cancelada" and not todo:
-                texto = b"".join(guardado).decode("utf-8", "replace").rstrip().splitlines()
+                texto = guardado.decode("utf-8", "replace").rstrip().splitlines()
                 if len(texto) > 80:
                     decir("    ... (completo: enjambre ver %d)" % id_)
                 for x in texto[-80:]:
@@ -232,6 +314,9 @@ def correr_grupo(proy, partes, opciones, *, cpus, memoria, gpu, prioridad, todo=
         for id_, _ in tareas:           # las que no llegaron a empezar
             if base.tarea(id_)["estado"] == "espera":
                 base.poner(id_, estado="cancelada", termino=time.time())
+    if tests and not any(codigos) and all(sin_tests(tests, base.registro(i)) for i, _ in tareas):
+        decir("✗ No corrió ningún test. ¿El filtro no coincide con nada, o falta algo que no se copia, como .git?")
+        return 1
     filas = [base.tarea(i) for i, _ in tareas]
     por_pc = {}
     for f in filas:
@@ -240,7 +325,24 @@ def correr_grupo(proy, partes, opciones, *, cpus, memoria, gpu, prioridad, todo=
     decir("%s %d de %d partes bien en %.1f s · %s" % (
         "✓" if not any(codigos) else "✗", sum(c == 0 for c in codigos), len(codigos), time.time() - inicio,
         ", ".join("%s: %d" % x for x in sorted(por_pc.items()))))
-    return next((c for c in codigos if c), 0)
+    # 130 es una que se cortó por la falla de otra: vale el código de esa.
+    return next((c for c in codigos if c not in (0, 130)), 130 if any(codigos) else 0)
+
+
+SIN_TESTS = r"^(\W|ℹ)*(tests 0|No test( file)?s found.*|%s|.*\[no test(s to run| files)\])$" % NINGUNO
+CON_TESTS = r"^(\W|ℹ)*tests [1-9]|^ok +\t(?!.*\[no tests to run\]$)"
+
+
+def sin_tests(nombre, registro):
+    """¿Dice esa parte que no corrió ninguno? En un «npm test» cualquiera no se puede saber."""
+    with open(registro, "rb") as f:
+        f.seek(max(0, os.fstat(f.fileno()).st_size - (1 << 16)))
+        texto = re.split(r"^\[enjambre\] corriendo .*", f.read().decode("utf-8", "replace"), flags=re.M)[-1]  # sin la instalación
+    texto = re.sub(r"\x1b\[[\d;]*m|^\[enjambre\] .*", "", texto, flags=re.M)
+    if nombre == "playwright":          # no dice nada
+        return not texto.strip()
+    return nombre not in ("npm test", "cargo test") and bool(
+        re.search(SIN_TESTS, texto, re.M)) and not re.search(CON_TESTS, texto, re.M)
 
 
 def bloque_por_defecto(total, util):

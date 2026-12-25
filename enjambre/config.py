@@ -97,16 +97,17 @@ def guardar(c):
     os.chmod(DIR_CONFIG, 0o700)     # quien escriba acá corre comandos en todas las PCs
     nuevo = ARCHIVO.with_suffix(".tmp")
     with open(nuevo, "w", encoding="utf-8") as f:
-        f.write("# PCs de enjambre. Se puede editar a mano; las opciones están en el README.\n\n")
+        f.write("# PCs de enjambre. Se puede editar a mano; las opciones están en el README.\n"
+                "# «enjambre pc» lo vuelve a escribir entero: los comentarios que agregues se pierden.\n\n")
         c.write(f)
     nuevo.replace(ARCHIVO)
 
 
 def pcs(todas=False):
-    lista = []
-    for seccion in _leer().sections():
+    lista, c = [], _leer()
+    for seccion in c.sections():
         if seccion.startswith("pc "):
-            s = _leer()[seccion]
+            s = c[seccion]
             try:
                 pc = PC(_nombre_valido(seccion[3:].strip()), _ssh_valido(s.get("ssh", "").strip()),
                         shlex.split(s.get("opciones_ssh", "")), s.getint("max_cpus", 0),

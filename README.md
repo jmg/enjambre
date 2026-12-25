@@ -94,7 +94,7 @@ enjambre ver 12 -f
 
 ![La conexión se corta en medio de una tarea y la salida sigue sin perder nada](docs/wifi.png)
 
-La tarea no depende de la conexión. Si la señal vuelve antes de 90 segundos, sigue todo donde estaba, también las
+La tarea no depende de la conexión. Si la señal vuelve antes de 75 segundos, sigue todo donde estaba, también las
 copias a medio hacer y los puertos abiertos. Si no vuelve, la tarea empieza de nuevo en otra PC. Antes de eso, la que
 quedó sola corta lo suyo, así nunca corre en las dos a la vez.
 
@@ -127,17 +127,17 @@ Opciones de las tareas:
 |---|---|
 | `--en PC` | Solo en esa PC |
 | `--cpus 4`, `--memoria 4G`, `--gpu` | Lo que reserva. Sirve para no saturar la PC; no es un tope. La GPU, solo NVIDIA |
-| `--traer RUTA` | Trae ese archivo o carpeta al terminar. Nunca `.git` ni nada que caiga fuera del proyecto |
+| `--traer RUTA` | Trae ese archivo o carpeta al terminar. Nunca lo que acá es más nuevo, `.git` ni nada fuera del proyecto |
 | `--limite 10m` | La corta si se pasa |
 | `--prioridad 5` | Más alto, antes |
 | `--una-vez` | No repetirla si se pierde la PC |
 
-Con el comando entre comillas, las opciones van antes o después. Sin comillas van antes, porque lo que sigue es parte
-del comando: `enjambre correr --en notebook make test`.
+Si el comando va entre comillas y tiene espacios, las opciones van antes o después. Si no, van antes, porque lo que
+sigue es parte del comando: `enjambre correr --en notebook make test`.
 
 ## Qué se copia
 
-El proyecto va a `~/.enjambre/proyectos/` de la otra PC, en una carpeta que solo lee ese usuario. Nunca escribe en los
+El proyecto va a `~/enjambre-copias/` de la otra PC, en una carpeta que solo lee ese usuario. Nunca escribe en los
 proyectos que esa PC ya tenga. En la PC propia, corre en la carpeta de siempre.
 
 **No se copian** `node_modules`, los entornos virtuales de Python, `.git` ni los `.env` (sí `.env.example` y
@@ -168,14 +168,14 @@ Por PC, en `~/.config/enjambre/config.ini`:
 | `dejar_cpus`, `dejar_memoria` | Lo que queda libre para quien usa esa PC |
 | `max_cpus` | Lo más que puede usar |
 | `preferencia` | Más alto, más tareas |
-| `tolerancia` | Segundos que espera a que vuelva la conexión (90) |
+| `tolerancia` | Segundos que espera a que vuelva la conexión (90). La tarea se corta 15 antes; con menos de 40, a la mitad |
 | `antes` | Algo que correr antes de cada tarea, como cargar un entorno |
 
 ## Límites
 
 - **No lo uses para deploys** ni para nada que no se pueda repetir: si se pierde una PC, la tarea empieza de nuevo.
-- Los tests corren una parte por PC a la vez, porque suelen usar puertos y bases fijas.
-- Las tareas no reciben teclado ni las variables de tu terminal: ponelas en el comando, `"FOO=1 npm test"`.
+- Los tests de un proyecto corren de a una parte por PC, porque suelen usar puertos y bases fijas.
+- Las tareas no reciben teclado ni, en otra PC, las variables de tu terminal: ponelas en el comando, `"FOO=1 npm test"`.
 - Los contenedores de Docker que deje prendidos una tarea no se apagan solos.
 - `correr`, `tests` y `partir` ejecutan código del proyecto: no los uses en un repo en el que no confíes.
 - Para algo de pocos segundos, copiar puede tardar más que correrlo.
@@ -186,7 +186,7 @@ Por PC, en `~/.config/enjambre/config.ini`:
 |---|---|
 | `Permission denied` o `Host key verification failed` | Tiene que entrar sin preguntar nada: `ssh-copy-id PC` y `ssh PC true` |
 | No encuentra un programa que en esa PC está | Lo carga tu `.bashrc`, que por SSH no se lee entero. Cargalo con `antes`. Con nvm no hace falta |
-| Algo falla allá y acá no | Suele ser un `.env` que no se copió. `incluir = .env` |
+| Algo falla allá y acá no | Suele ser que no se copian `.env` ni `.git`. `incluir = .env` |
 | «Imprime algo al entrar por SSH» | Sacá el `echo` del `~/.bashrc` de esa PC |
 | Quedaron archivos de root en la copia | Los dejó un contenedor. El mensaje dice qué borrar |
 
@@ -194,7 +194,7 @@ Por PC, en `~/.config/enjambre/config.ini`:
 
 ```bash
 python3 -m unittest tests/test_reparto.py    # rápidas
-python3 tests/simular.py                     # 5 PCs y un Wi-Fi con cortes, simulados con Docker: 2 minutos
+python3 tests/simular.py                     # 5 PCs y un Wi-Fi con cortes, simulados con Docker
 python3 tests/caos.py 200                    # 200 segundos de cortes y PCs congeladas al azar
 ```
 

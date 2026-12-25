@@ -49,6 +49,21 @@ def permitidas(tarea, pcs):
             and p.nombre not in tarea.get("excluir", ())]
 
 
+def hermana(tarea, reservas):
+    """¿Ya hay ahí otra que no puede correr a la vez? También la de otro «enjambre tests» del mismo proyecto."""
+    return tarea.get("una_por_pc") and any(r.get("grupo") == tarea["grupo"] or (
+        r.get("una_por_pc") and r["raiz"] == tarea["raiz"]) for r in reservas)
+
+
+def guardable(tarea, pc, medida, reservas):
+    """¿Entraría cuando terminen las de enjambre? Si lo que falta lo ocupa otro programa o una
+    hermana, guardarle la PC no la ayuda y deja esperando a todas las demás."""
+    vacia = {**medida, "disponible": medida["disponible"] + sum(r.get("usada", 0) for r in reservas)}
+    if any(r.get("gpu") for r in reservas):
+        vacia["gpus"] = [{**g, "libre": g["memoria"]} for g in medida["gpus"]]
+    return not hermana(tarea, reservas) and cabe(tarea, capacidad(pc, vacia, []))
+
+
 def elegir(tarea, pcs, medidas, reservas, bloqueadas=()):
     """La PC con más CPU libre de verdad entre las que tienen lugar. None si ninguna."""
     mejor, puntos = None, None
@@ -56,7 +71,7 @@ def elegir(tarea, pcs, medidas, reservas, bloqueadas=()):
         if pc.nombre not in medidas or pc.nombre in bloqueadas:
             continue
         propias = reservas.get(pc.nombre, [])
-        if tarea.get("una_por_pc") and any(r.get("grupo") == tarea["grupo"] for r in propias):
+        if hermana(tarea, propias):
             continue
         cap = capacidad(pc, medidas[pc.nombre], propias)
         if cabe(tarea, cap):
@@ -84,9 +99,9 @@ def turno(uid, espera, pcs, medidas, reservas, ahora):
             candidatas = []
             for pc in permitidas(tarea, pcs):
                 if pc.nombre in medidas and pc.nombre not in bloqueadas:
-                    cap = capacidad(pc, medidas[pc.nombre], reservas.get(pc.nombre, []))
-                    if not imposible(tarea, cap):
-                        candidatas.append((cap["libres"], pc.nombre))
+                    propias = reservas.get(pc.nombre, [])
+                    if guardable(tarea, pc, medidas[pc.nombre], propias):
+                        candidatas.append((capacidad(pc, medidas[pc.nombre], propias)["libres"], pc.nombre))
             if candidatas:
                 bloqueadas.add(max(candidatas)[1])
     return None
