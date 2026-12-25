@@ -155,7 +155,7 @@ class Pedido(BaseHTTPRequestHandler):
         if not es_mia(self.client_address[1]):
             return self.negar(403, "Este modelo es de otro usuario")
         if self.headers.get("Host", "").rsplit(":", 1)[0] not in ACA or origen and not re.fullmatch(
-                r"https?://(localhost|127\.0\.0\.1)(:\d+)?", origen):
+                r"[a-z][a-z0-9+.-]*://(localhost|127\.0\.0\.1)(:\d+)?", origen):
             return self.negar(403, "Solo desde esta PC, por http://localhost")
         if not re.fullmatch("[!-~]+", self.path):
             return self.negar(400, "La dirección tiene letras que van codificadas con %")

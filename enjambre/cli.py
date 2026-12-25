@@ -122,7 +122,8 @@ def al_cortar(evento):
 
 
 def va_a_otra(a):
-    return any(not p.local and a.en in (None, p.nombre) for p in config.pcs())
+    """¿Puede correr en otra PC? A la de --en va aunque esté en pausa: la espera."""
+    return any(not p.local and p.nombre == (a.en or p.nombre) for p in config.pcs(todas=bool(a.en)))
 
 
 def avisar_claves(a, proy):
@@ -267,7 +268,8 @@ def c_tests(a):
                    "o poné cómo se instala en «preparar», en %s" % (", ".join(con), config.ARCHIVO_PROYECTO))
     print("Tests con %s: %s" % (nombre, "%d partes" % n if n > 1 else "una sola parte"), flush=True)
     return _grupo(a, proy, [("%d/%d" % (i, n), c) for i, c in enumerate(comandos, 1)], rec, op,
-                  separar=time.strftime("%Y%m%d-%H%M%S"), tests=nombre)
+                  # con decimales: al repetir una parte se borra su carpeta, y no puede ser la de otro «enjambre tests»
+                  separar=time.strftime("%Y%m%d-%H%M%S-") + "%06d" % (time.time_ns() // 1000 % 10 ** 6), tests=nombre)
 
 
 def c_partir(a):

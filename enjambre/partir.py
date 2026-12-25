@@ -117,7 +117,7 @@ def mio(ruta):
 
 def pide(ruta):        # depends(request, [...], scope="session"), adentro de un test
     with open(ruta, "rb") as f:
-        return re.search(rb'''depends[(][^()]*["'](session|package)["']''', f.read())
+        return re.search(rb'''depends[(]([^()]|[(][^()]*[)])*["'](session|package)["']''', f.read())
 
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config, items):

@@ -99,14 +99,14 @@ class Ejecutor:
             if self.cortar():
                 raise Cancelada
             t = base.tarea(self.id)
-            pedido = base.pedido(t)
+            pedido, o = base.pedido(t), t["opciones"]
             todas = self.grupo.pcs(self.avisar)
             en_pausa = [p.nombre for p in reparto.permitidas(pedido, todas) if not p.activa]
             disponibles = [p for p in todas if p.activa]
             posibles = reparto.permitidas(pedido, disponibles)
             sin_datos = "; ".join("%s %s" % (p.nombre, reparto.sin_datos(pedido, p)) for p in disponibles
                                   if pedido["en"] in (None, p.nombre) and reparto.sin_datos(pedido, p))
-            if not posibles and not en_pausa:
+            if not posibles and not en_pausa and not o.get("perdidas"):
                 raise Error("No queda ninguna PC donde correrla" + (
                     ": %s." % sin_datos if sin_datos and not pedido["excluir"]
                     else ": «%s» ya no está." % pedido["en"] if pedido["en"] and not pedido["excluir"]
@@ -114,6 +114,10 @@ class Ejecutor:
             buenas, errores = red.medidas(disponibles)
             razones = {p.nombre: reparto.imposible(pedido, reparto.capacidad(p, buenas[p.nombre], []))
                        for p in posibles if p.nombre in buenas}
+            if o.get("perdidas") and None not in razones.values():      # ninguna otra contesta y puede: que vuelva la que vuelva
+                o["excluir"] = sorted(set(o["excluir"]) - set(o.pop("perdidas")))
+                base.poner(self.id, opciones=json.dumps(o))
+                continue
             if razones and len(razones) == len(posibles) and all(razones.values()):
                 nadie = "; ".join("%s %s" % x for x in razones.items())
                 if not en_pausa:
@@ -373,12 +377,6 @@ class Ejecutor:
         """Las PCs que le quedan a una que ya falló en alguna."""
         return reparto.permitidas(base.pedido(t), [p for p in self.grupo.pcs(self.avisar) if p.activa])
 
-    def _sirve_otra(self, t):
-        """¿Alguna de esas contesta y podría con la tarea? A una apagada se la puede esperar para siempre."""
-        pedido, otras = base.pedido(t), self._otras(t)
-        buenas = red.medidas(otras)[0]
-        return any(not reparto.imposible(pedido, reparto.capacidad(p, buenas[p.nombre], [])) for p in otras if p.nombre in buenas)
-
     def correr(self):
         """Devuelve el código de salida del comando."""
         estado, codigo, nota = "error", 1, ""
@@ -405,7 +403,7 @@ class Ejecutor:
                         self.avisar("%s: %s" % (pc.nombre, e))
                         o["excluir"] = sorted(set(o.get("excluir", [])) | {pc.nombre})
                         o["sin_lugar"] = o.get("sin_lugar", 0) + 1      # ahí no corrió: no gasta un intento
-                        if o.get("en") or not self._otras(t):
+                        if o.get("en") or not self._otras(t) and not o.get("perdidas"):
                             nota = "%s: %s" % (pc.nombre, e)
                             break
                         base.poner(self.id, estado="espera", pc=None, opciones=json.dumps(o))
@@ -422,9 +420,8 @@ class Ejecutor:
                         break
                     nota = ""
                     if not o.get("en") and not (o.get("datos") and pc.datos_id):    # sin esa, la carpeta no está en ninguna
-                        o["excluir"] = sorted(set(o.get("excluir", [])) | {pc.nombre})
-                        if not self._sirve_otra(t):
-                            o["excluir"] = []       # no hay otra: que vuelva la que vuelva
+                        for x in ("excluir", "perdidas"):
+                            o[x] = sorted(set(o.get(x, [])) | {pc.nombre})
                     self.avisar("vuelve a la cola")
                     base.poner(self.id, estado="espera", pc=None, opciones=json.dumps(o))
         except (Cancelada, copia.Cortada):

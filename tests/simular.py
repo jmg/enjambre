@@ -1885,6 +1885,26 @@ def t_cola_se_pierde_y_la_otra_esta_apagada():
     igual((p.returncode, o), (0, b"LISTO-sim-b\n"), e.decode())
 
 
+def t_cola_se_pierde_y_las_otras_no_sirven():
+    """Una no puede instalar y la otra está apagada: vuelve a la que se perdió, que ya contesta."""
+    red = Wifi("d")
+    red.cortar()
+    c = Caso("nosirven", pcs="bcd", redes={"b": Wifi("b"), "c": Wifi("c"), "d": red}, ajustes={"b": "preferencia = 50\n"},
+             archivos={".enjambre.ini": "[proyecto]\npreparar = [ $(hostname) = sim-b ]\n"})
+    p = c.abrir("correr", "--cpus", "1", "--memoria", "50M",
+                "echo v >> ~/nosirven; [ $(wc -l < ~/nosirven) = 2 ] || exec -a nosirven-sleep sleep 99; echo LISTO-$(hostname)")
+    hasta(lambda: en_pc("b", "pgrep -f ^nosirven-sleep"), que="arrancar")
+    time.sleep(1)
+    en_pc("b", "kill -9 $(ps -o ppid= -p $(pgrep -f ^nosirven-sleep | head -1))")
+    try:
+        o, e = p.communicate(timeout=con_carga(60))
+    except subprocess.TimeoutExpired:
+        p.send_signal(signal.SIGINT)
+        raise AssertionError("quedó esperando: %s" % (p.communicate(),))
+    igual((p.returncode, o), (0, b"LISTO-sim-b\n"), e.decode())
+    assert "no se pudieron instalar" in e.decode(), e.decode()
+
+
 def t_cola_matan_al_que_abrio_el_puerto():
     """El túnel no puede quedar vivo con el puerto ocupado."""
     c = Caso("matatunel", pcs="b", archivos={"x": "x"}, tolerancia=12)

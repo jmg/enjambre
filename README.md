@@ -213,7 +213,7 @@ Opciones de las tareas:
 |---|---|
 | `--en PC` | Solo en esa PC |
 | `--cpus 4`, `--memoria 4G`, `--gpu` | Lo que reserva. Sirve para no saturar la PC; no es un tope. La GPU, solo NVIDIA |
-| `--traer RUTA` | Trae ese archivo o carpeta al terminar; acepta comodines. Nunca pisa lo que acá es más nuevo ni toca `.git` o algo fuera del proyecto. Con `.` o una carpeta no vienen `.env`, `node_modules`, `.venv`, `.next` y similares: para traer uno, nombralo. Una carpeta que git ignora, como `dist`, viene entera |
+| `--traer RUTA` | Trae ese archivo o carpeta al terminar; acepta comodines. Nunca pisa lo que acá es más nuevo ni toca `.git` o algo fuera del proyecto. Con `.` o una carpeta no vienen `.env`, `node_modules`, `.venv`, `.next` y similares: para traer uno, nombralo. De una carpeta que git ignora, como `dist`, viene también su `node_modules` |
 | `--limite 10m` | La corta si se pasa |
 | `--prioridad 5` | Más alto, antes |
 | `--una-vez` | No repetirla si se pierde la PC |

@@ -17,7 +17,7 @@ import threading
 import time
 from pathlib import Path
 
-from .config import Error
+from .config import ARCHIVO_PROYECTO, Error
 from .red import SinLugar, insistir, ssh
 
 
@@ -59,16 +59,20 @@ def filtros(proy):
 
 def _como_rsync(patron):
     """Un patrón de rsync como expresión regular de "/ruta", que en una carpeta termina en "/"."""
-    trozos = re.split(r"(/\*\*\*$|\*\*|\*|\?|\[[^]]+\])", patron.strip("/"))
+    trozos = re.split(r"(/\*\*\*$|\*\*|\*|\?|\\[][*?\\]|\[(?![!^]\])(?:\\.|[^]\\])+\])", patron.strip("/"))
     cuerpo = "".join(re.escape(x) if i % 2 == 0 else {"/***": "(?:/.+|(?=/$))", "**": ".*", "*": "[^/]*", "?": "[^/]"}.get(x)
-                     or "[%s]" % x[1:-1].replace("[", r"\[").replace("!", "^", x[1] == "!") for i, x in enumerate(trozos))
+                     or (re.escape(x[1]) if x[0] == "\\" else "[%s]" % x[1:-1].replace("[", r"\[").replace("!", "^", x[1] == "!"))
+                     for i, x in enumerate(trozos))
     return ("/" if patron[0] == "/" else "" if patron[:2] == "**" else ".*/") + cuerpo + "(?<!/)/" + "?" * (patron[-1] != "/")
 
 
 def saltea(proy):
     """filtros() como función: ¿esta ruta no se copia? Las carpetas van con "/" al final."""
     reglas = [x[2:].split("=", 1) for x in filtros(proy)]       # como en rsync, vale la primera que coincide
-    una = re.compile("|".join("(?P<%s%d>%s)" % (que, i, _como_rsync(x)) for i, (que, x) in enumerate(reglas)), re.S).fullmatch
+    try:
+        una = re.compile("|".join("(?P<%s%d>%s)" % (que, i, _como_rsync(x)) for i, (que, x) in enumerate(reglas)), re.S).fullmatch
+    except re.error:
+        raise Error("No entiendo algún comodín de incluir o excluir, en %s." % ARCHIVO_PROYECTO)
 
     def no_va(ruta):
         m = una("/" + ruta)
@@ -282,12 +286,16 @@ AL_TRAER = ["-R", "--no-implied-dirs", "-u", "--exclude=.git", "--exclude=.git/*
 
 
 def no_se_trae(proy, ruta):
-    """Lo que no se lleva tampoco se trae: acá hay otro .venv y otro .env. Pero si nombran uno, o la salida de una
-    compilación, va entero: el node_modules de adentro es parte de ella."""
+    """Lo que no se lleva tampoco se trae: acá hay otro .venv y otro .env. Si nombran uno, va entero. De la salida de
+    una compilación viene también el node_modules, que es parte de ella."""
     propias = NUNCA + CLAVES_NO
-    if any(fnmatch.fnmatchcase(y, x) for y in ruta.split("/") for x in propias) or ruta != "." and _ignoradas(proy.raiz, [ruta]):
+    if any(fnmatch.fnmatchcase(y, x) for y in ruta.split("/") for x in propias):
         return [".git"]
-    return propias
+    # Un comodín, si es salida todo lo que nombra acá. Y si git ignora hasta la carpeta donde uno trabaja, no se sabe cuál es.
+    rutas = {ruta, *(os.path.relpath(x, proy.raiz) for x in proy.raiz.glob(ruta))} if ruta != "." else {ruta}
+    ignoradas = _ignoradas(proy.raiz, [*sorted(rutas), proy.subcarpeta])
+    # Cuál es salida se deduce, y puede fallar: lo que no se puede volver a hacer no viene nunca.
+    return [".git", ".venv", "venv"] + CLAVES_NO if rutas <= ignoradas and proy.subcarpeta not in ignoradas else propias
 
 
 def _filtrar(reglas):
@@ -318,7 +326,7 @@ def traer(pc, proy, n, rutas, destino=None, cortar=None, avisar=None):
                 # Por la fecha de cambio y no la de modificación, que cp -p conserva. Lo que no se trae no puede estar
                 # en la lista: rsync da error.
                 buscar = 'find "$@" \\( %s \\) ! \\( %s \\) -prune -o ! -type d -cnewer "$0" -print0' % (
-                    _en_find(fuera), _en_find(CLAVES_SI))
+                    _en_find(fuera + [x + "/*" for x in fuera]), _en_find(CLAVES_SI))      # lo segundo, por «*/*»
                 # Los comodines, sin comillas. Con xargs, porque pueden dar más nombres de los que entran en una orden.
                 listar = "(cd %s && printf '%%s\\0' ./%s | xargs -0 sh -c %s \"$HOME\"/%s) > %s.lista 2>/dev/null; " % (
                     shlex.quote(carpeta(proy, n)), re.sub(r"[^*?\[\]]+", lambda x: shlex.quote(x.group(0)), ruta),
@@ -357,7 +365,8 @@ def juntar(proy, rutas, destino, desde):
         def va(x):
             return x in CLAVES_SI or not any(fnmatch.fnmatchcase(x, y) for y in fuera)
         # Como en la terminal: un [id] que no es comodín de nada es ese nombre.
-        for x in ([x for x in proy.raiz.glob(ruta) if va(x.name)] or [proy.raiz / ruta]) if ruta != "." else [proy.raiz]:
+        nombra = [x for x in proy.raiz.glob(ruta) if all(map(va, x.relative_to(proy.raiz).parts))] if ruta != "." else []
+        for x in nombra or [proy.raiz / ruta]:
             for madre, carpetas, archivos in os.walk(x) if x.is_dir() and not x.is_symlink() else [(x.parent, [], [x.name])]:
                 archivos += [d for d in carpetas if os.path.islink(os.path.join(madre, d))]
                 carpetas[:] = [d for d in carpetas if va(d)]
@@ -392,11 +401,13 @@ def _varios(raiz):
 
 def _ignoradas(raiz, carpetas):
     """Las que git ignora son salida de una compilación: su package.json no es para instalar acá. Una con su propio
-    .git no: es otro proyecto."""
+    .git no: es otro proyecto. Y ninguna, si el proyecto entero está en algo que ignora otro repositorio."""
     try:
-        r = subprocess.run(["git", "check-ignore", "--stdin", "-z"], input=b"".join(os.fsencode(x) + b"/\0" for x in carpetas),
+        r = subprocess.run(["git", "check-ignore", "--stdin", "-z"], input=b"".join(os.fsencode(x) + b"/\0" for x in (".", *carpetas)),
                            cwd=str(raiz), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        return {x[:-1] for x in os.fsdecode(r.stdout).split("\0") if x and not (raiz / x / ".git").exists()}
+        salen = {x[:-1] for x in os.fsdecode(r.stdout).split("\0") if x}
+        return {x for x in salen if "." not in salen and not any(
+            (raiz / y / ".git").exists() for y in [x, *Path(x).parents][:-1])}
     except OSError:
         return set()
 
@@ -451,8 +462,10 @@ def preparacion(proy):
         elif re.search(r'"(devD|d)ependencies"\s*:\s*\{\s*"', leer("package.json")) and hay("package.json"):
             aca.append("npm install --no-audit --no-fund --no-package-lock")
         if aca:         # el cliente de Prisma y los parches van a parar a node_modules
-            for x in sorted([*d.glob("prisma/**/*.prisma"), *d.glob("patches/*.patch")]):
-                hay(str(x.relative_to(d)))
+            de_todos = ("*/prisma/**/*.prisma", "*/*/prisma/**/*.prisma") if varios else ()
+            for x in sorted(y for z in ("prisma/**/*.prisma", "patches/*.patch", *de_todos) for y in d.glob(z)):
+                if "node_modules" not in x.parts:
+                    hay(str(x.relative_to(d)))
         if aca and any(d.glob("playwright.config.*")):
             aca.append("npx playwright install")
         texto = leer("pyproject.toml")

@@ -228,6 +228,10 @@ class Datos(unittest.TestCase):
         self.assertEqual([(p.nombre, p.ssh, p.activa) for p in config.pcs(True)], [("aca", "", True), ("torre", "torre", False)])
         config.quitar_pc("torre")
         self.assertEqual([p.nombre for p in config.pcs(True)], ["aca"])
+        dos = "[pc torre]\nssh = nueva\n[pc  torre]\nssh = vieja\n"        # cuál vale no se sabe: que no se pierda ninguna
+        (self.d / "config.ini").write_text(dos)
+        self.assertRaises(Error, config.agregar_pc, "c", "c")
+        self.assertEqual((self.d / "config.ini").read_text(), dos)
 
     def test_orden_sshfs(self):
         orden = datos.orden_sshfs(PC("a", "ana@a", ["-o", "Ciphers=x,y"], tolerancia=60, datos="/mis datos"), "/p")
@@ -494,7 +498,8 @@ class Partes(unittest.TestCase):
     def test_pytest_depende_de_otro_archivo(self):
         """Con depends() adentro del test no hay marca: quedaría salteado, y todo «bien»."""
         self.poner("test_a.py")
-        for texto, codigo in (("depends(request, ['x'])\n@fixture(scope='session')", 0), ("depends(request,\n  ['test_a.py::x'], scope='session')", 4)):
+        for texto, codigo in (("depends(request, ['x'])\n@fixture(scope='session')", 0), ("depends(request,\n  ['test_a.py::x'], scope='session')", 4),
+                              ("depends(f(x), ['x'.format(y)])\n@fixture(scope='session')", 0), ("depends(request, ['test_a.py::x[{}]'.format(x)], 'session')", 4)):
             self.poner("test_b.py", texto)
             self.assertEqual(self.pytest(2)[0], [0, 0], texto)      # sin ese complemento, depends() es otra cosa
             with mock.patch.dict(os.environ, CON="pytest_dependency"):
@@ -627,7 +632,7 @@ class Vivo(unittest.TestCase):
             self.poner(x, "x")
         (self.d / "enlace").symlink_to("web")
         self.poner("Cargo.toml")
-        for excluir in ("/dist, *.pem, datos/", "web/src, tmp?/*, dist/***", "web/**, [!a]*1", "web/*/b.txt, **/a/f, [[]a], v/**/c", ""):
+        for excluir in ("/dist, *.pem, datos/", "web/src, tmp?/*, dist/***", "web/**, [!a]*1", "web/*/b.txt, **/a/f, [[]a], v/**/c", r"\[a\], v/\*, web/s[\[r]c, [!]", ""):
             proy = config.Proyecto(self.d, ".", {"excluir": excluir, "incluir": ".env" if "pem" in excluir else ""})
             r = subprocess.run(["rsync", "-rln", "--out-format=%n", *copia.filtros(proy), "%s/" % self.d, "%s/no/" % self.d],
                                stdout=subprocess.PIPE, text=True, check=True).stdout.splitlines()
@@ -715,12 +720,24 @@ class Ordenes(unittest.TestCase):
         (self.d / ".git").mkdir()
         for x in (".env", "test_a.py", "docs/requirements.txt"):
             self.poner(x)
-        for args, avisa in (((), True), (("--en", "aca"), False)):
+        pausada = PC("c", "c", activa=False)
+        for args, avisa in (((), True), (("--en", "aca"), False), (("--en", "c"), True)):
             with contextlib.redirect_stderr(io.StringIO()) as e, contextlib.redirect_stdout(io.StringIO()), mock.patch.object(
-                    config, "pcs", lambda todas=False: [PC("aca"), B]), mock.patch.object(partir, "correr_grupo"), \
+                    config, "pcs", lambda todas=False: [PC("aca"), B] + [pausada] * todas), mock.patch.object(partir, "correr_grupo"), \
                     mock.patch.object(partir, "pcs_utiles", return_value=2), mock.patch.object(cli, "al_cortar"), mock.patch("os.getcwd", return_value=str(self.d)):
                 cli.c_tests(self.leer("tests", *args))
             self.assertEqual(["de Python de docs" in e.getvalue(), "no copio .env" in e.getvalue()], [avisa] * 2)
+
+    def test_dos_veces_en_el_mismo_segundo(self):
+        """Al repetir una parte se borra su carpeta: no puede ser la misma que usa el otro."""
+        self.poner("a.test.js")
+        self.poner("package.json", '{"scripts": {"test": "node --test"}}')
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()), mock.patch.object(
+                partir, "correr_grupo") as g, mock.patch.object(partir, "pcs_utiles", return_value=1), mock.patch.object(cli, "al_cortar"), \
+                mock.patch("os.getcwd", return_value=str(self.d)), mock.patch("time.strftime", return_value="20261225-030000"):
+            for _ in range(2):
+                cli.c_tests(self.leer("tests"))
+        self.assertEqual(len({x[1]["separar"] for x in g.call_args_list}), 2)
 
     def test_ver_de_a_pedazos(self):
         """Un registro puede tener 8 GB."""
@@ -998,6 +1015,35 @@ class ColaCargada(unittest.TestCase):
                 e.correr()
             self.assertEqual((corrio[:1], len(corrio)), (["a"], 2), (b, base.tarea(e.id)["nota"]))
 
+    def test_vuelve_si_la_otra_deja_de_servir(self):
+        """La otra contestaba cuando se perdió esta. Después se apaga mientras espera lugar ahí, o resulta que no puede."""
+        config.ARCHIVO.write_text("[pc a]\n[pc b]\n")
+        for sin_lugar, corren in ((False, ["a", "a"]), (True, ["a", "b", "a"])):
+            corrio = []
+
+            def intento(e, pc, t):
+                corrio.append(pc.nombre)
+                if pc.nombre == "b":
+                    raise red.SinLugar("no se pudieron instalar las dependencias")
+                if len(corrio) == 1:
+                    raise red.Suelta("se reinició")
+                return {"codigo": 0, "motivo": None}
+
+            def medir(pc, espera):
+                if pc.nombre == "b" and corrio and not sin_lugar:       # la medida de recién decía que estaba
+                    raise red.Perdida("timed out")
+                return {**medida(uso=0 if pc.nombre == "a" else .5), "activos": [] if sin_lugar or pc.nombre == "a" else [
+                    {"uid": "ajena-1", "cpus": 12, "memoria": 1, "usada": 1, "gpu": False}]}
+            with base.abrir(True) as con:
+                con.execute("DELETE FROM medidas")
+            with mock.patch.object(red, "medir", medir), mock.patch.object(ejecutar.Ejecutor, "_intento", intento):
+                e = ejecutar.Ejecutor(self.crear()["id"], self.proy)
+                reloj = threading.Timer(40, e.cancelar.set)
+                reloj.start()
+                self.addCleanup(reloj.cancel)
+                e.correr()
+            self.assertEqual((corrio, base.tarea(e.id)["estado"]), (corren, "lista"), base.tarea(e.id)["nota"])
+
     def test_dos_veces_los_tests_del_mismo_proyecto(self):
         def turno(raiz, **k):
             r = [tarea("x", 1, una_por_pc=True, raiz="/p")]
@@ -1233,6 +1279,12 @@ chmod +x "$4/bin/pip" """)
         self.poner("web/prisma/schema.prisma", "2")
         self.assertEqual(self.preparar(), (0, ["npm web"]))
         self.assertEqual(self.preparar(), (0, []))
+        self.poner("package.json", '{"workspaces": ["paquetes/*"]}')     # se instala todo desde la raíz
+        self.poner("package-lock.json", "{}")
+        self.poner("paquetes/db/prisma/schema.prisma", "1")
+        self.assertEqual(self.preparar()[1][:1], ["npm mi-proyecto"])
+        self.poner("paquetes/db/prisma/schema.prisma", "2")
+        self.assertEqual(self.preparar()[1][:1], ["npm mi-proyecto"])
 
     @unittest.skipUnless(shutil.which("git"), "hace falta git")
     def test_lo_que_git_ignora(self):
@@ -1243,15 +1295,42 @@ chmod +x "$4/bin/pip" """)
         self.assertEqual([x[0] for x in copia.preparacion(self.proy())], ["-x", "web"])
         self.poner("api/.git/HEAD")                                  # otro repositorio, adentro de este
         self.assertEqual([x[0] for x in copia.preparacion(self.proy())], ["-x", "api", "web"])
-        # La salida de una compilación viene entera: su node_modules es parte de ella.
+        # De la salida de una compilación viene su node_modules, que es parte de ella. Un .env, ni de ahí.
+        self.poner("salida/.env", "de acá")
         self.llevar()
-        for x in ("salida/server/node_modules/m", ".next/standalone/node_modules/m", "web/node_modules/m", "web/x"):
+        for x in ("salida/.env", "salida/venv/m", "salida/server/node_modules/m", ".next/standalone/node_modules/m", "web/node_modules/m", "web/x"):
             self.en_alla("mkdir -p %s; echo x > %s" % (os.path.dirname(x), x))
         for destino in (None, self.aca / "enjambre-resultados/1"):
             self.en_alla(copia.poner_marca(self.proy(), 0) + "touch -c salida/server/node_modules/m .next/standalone/node_modules/m web/*/m web/x")
             self.assertEqual(self.traer("salida", ".next", "web", destino=destino), [])
             self.assertEqual(sorted(str(x.relative_to(destino or self.aca)) for x in (destino or self.aca).rglob("[mx]")),
                              [".next/standalone/node_modules/m", "salida/server/node_modules/m", "web/x"])
+        self.assertEqual((self.aca / "salida/.env").read_text(), "de acá")
+        self.assertRaises(Error, copia.saltea, self.proy(excluir="[z-a]"))
+
+    @unittest.skipUnless(shutil.which("git"), "hace falta git")
+    def test_carpeta_de_trabajo_que_git_ignora(self):
+        """No es la salida de una compilación: ahí hay un .env y un .venv de acá."""
+        for i, (repo, ignora, mia, sub, ruta) in enumerate((
+                ("p0", "pruebas/", "pruebas", "pruebas", "pruebas/."), ("p1", "/*\n!/web/", "web", ".", "*"),
+                ("p2", "api/", "api/web", ".", "api/web"), (".", "*", "web", ".", "web"))):
+            self.aca = self.d / ("p%d" % i)
+            for x in (".env", ".venv/x", "node_modules/x"):
+                self.poner("%s/%s" % (mia, x), "de acá")
+                os.utime(str(self.aca / mia / x), (1, 1))
+            self.poner("package-lock.json", "{}")
+            self.poner(mia + "/package-lock.json", "{}")
+            for x in (self.d / repo, *([self.aca / "api"] if "api" in mia else [])):
+                subprocess.run(["git", "init", "-q", str(x)], check=True)
+            (self.d / repo / ".gitignore").write_text(ignora + "\n")
+            self.alla = self.d / "casa" / copia.carpeta(self.proy(), 0)
+            self.llevar()
+            self.en_alla("cd %s; mkdir .venv node_modules; for x in .env .venv/x node_modules/x hecho; do echo de allá > $x; done" % mia)
+            with self.subTest(ruta):
+                self.assertEqual(copia.traer(self.pc, self.proy(sub), 0, [ruta]), [])
+                self.assertEqual({(self.aca / mia / x).read_text() for x in (".env", ".venv/x", "node_modules/x")}, {"de acá"})
+                self.assertEqual((self.aca / mia / "hecho").read_text(), "de allá\n")
+        self.assertEqual([x[0] for x in copia.preparacion(self.proy())], [".", "web"])
 
     def test_preparar_que_falla(self):
         self.assertEqual(self.preparar(preparar="cd /; echo ROTO; exit 7"), (7, []))
@@ -1338,7 +1417,8 @@ chmod +x "$4/bin/pip" """)
         hace = "mkdir -p tests/__pycache__ .venv web/node_modules/m; for x in tests/__pycache__/a tests/ok .venv/a .env web/node_modules/m/i web/ok; do echo x > $x; done"
         self.en_alla(copia.poner_marca(self.proy(), 0) + hace)
         subprocess.run(["bash", "-c", hace], cwd=str(self.aca), check=True)
-        for i, (ruta, espero) in enumerate(((".", ["tests/ok", "web/ok"]), ("*", ["tests/ok", "web/ok"]), ("tests", ["tests/ok"]), ("web/*", ["web/ok"]))):
+        for i, (ruta, espero) in enumerate(((".", ["tests/ok", "web/ok"]), ("*", ["tests/ok", "web/ok"]), ("tests", ["tests/ok"]), ("web/*", ["web/ok"]),
+                                              ("*/*", ["tests/ok", "web/ok"]))):
             self.assertEqual(self.traer(ruta, destino=r / ("a%d" % i)), [])
             self.assertEqual(copia.juntar(self.proy(), [ruta], r / ("b%d" % i), desde), [])
             for d in "ab":
@@ -1995,6 +2075,8 @@ class Adelante(unittest.TestCase):
     def test_pedidos_raros(self):
         r = self.prender("a")
         self.esperar(lambda: self.listas)
+        for origen in ("http://localhost:3000", "tauri://localhost"):       # el segundo, un programa de escritorio
+            self.assertEqual(self.pedir("", Origin=origen)[0], 200, origen)
         self.pedidos.clear()
         for esperado, pedido in ((400, {"camino": "/v1/mod\x7fels"}), (413, {"Content_Length": "1000000000000"}),
                                  (411, {"Content_Length": "1" * 5000}), (411, {"Content_Length": "\xb2"}), (411, {"Content_Length": "-1"}),

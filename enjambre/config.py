@@ -111,6 +111,8 @@ def cambiando():
         for seccion in [x for x in c.sections() if x.startswith("pc ")]:    # a mano se escribe también «[pc  torre]»
             bien = "pc " + seccion[3:].strip()
             if bien != seccion:
+                if bien in c:
+                    raise Error("«%s» está dos veces en %s. Dejá una." % (bien[3:], ARCHIVO))
                 c[bien] = dict(c[seccion])
                 c.remove_section(seccion)
         yield c
