@@ -41,6 +41,25 @@ def filtros(proy):
     return reglas + ["--exclude=" + x for x in fuera]
 
 
+def _como_rsync(patron):
+    """Un patrón de rsync como expresión regular de "/ruta", que en una carpeta termina en "/"."""
+    trozos = re.split(r"(/\*\*\*$|\*\*|\*|\?|\[[^]]+\])", patron.strip("/"))
+    cuerpo = "".join(re.escape(x) if i % 2 == 0 else {"/***": "(?:/.+|(?=/$))", "**": ".*", "*": "[^/]*", "?": "[^/]"}.get(x)
+                     or "[%s]" % x[1:-1].replace("[", r"\[").replace("!", "^", x[1] == "!") for i, x in enumerate(trozos))
+    return ("/" if patron[0] == "/" else "" if patron[:2] == "**" else ".*/") + cuerpo + "(?<!/)/" + "?" * (patron[-1] != "/")
+
+
+def saltea(proy):
+    """filtros() como función: ¿esta ruta no se copia? Las carpetas van con "/" al final."""
+    reglas = [x[2:].split("=", 1) for x in filtros(proy)]       # como en rsync, vale la primera que coincide
+    una = re.compile("|".join("(?P<%s%d>%s)" % (que, i, _como_rsync(x)) for i, (que, x) in enumerate(reglas)), re.S).fullmatch
+
+    def no_va(ruta):
+        m = una("/" + ruta)
+        return bool(m) and m.lastgroup.startswith("exclude")
+    return no_va
+
+
 def claves_sin_copiar(proy):
     """Los .env que quedan acá: puede ser la razón de que algo falle allá."""
     if any(x.startswith(".env") for x in proy.lista("incluir")):
@@ -146,9 +165,12 @@ for f,x in [(os.unlink,a) for a in archivos]+[(os.rmdir,c) for c in sorted(carpe
 
 def borrar_alla(pc, proy, n, archivos, carpetas):
     """Borra de la copia lo que se borró acá, y nada más."""
-    subprocess.run(ssh(pc) + [pc.ssh, "python3 -I -c %s %s" % (shlex.quote(BORRAR), shlex.quote(carpeta(proy, n)))],
-                   input=json.dumps([sorted(archivos), sorted(carpetas)]).encode() + b"\n",
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+    try:
+        subprocess.run(ssh(pc) + [pc.ssh, "python3 -I -c %s %s" % (shlex.quote(BORRAR), shlex.quote(carpeta(proy, n)))],
+                       input=json.dumps([sorted(archivos), sorted(carpetas)]).encode() + b"\n", check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+    except subprocess.SubprocessError:
+        raise Error("no pude borrar en %s lo que se borró acá, pruebo de nuevo" % pc.nombre)
 
 
 def ruta_valida(ruta, escrita=True):

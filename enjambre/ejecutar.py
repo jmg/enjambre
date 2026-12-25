@@ -175,7 +175,7 @@ class Ejecutor:
             antes = self._foto() if o.get("vivo") else None     # antes de copiar: así no se pierde ningún cambio
             self._copiar(pc, t, c)
         spec = self._spec(t, pc, os.path.normpath(os.path.join(dir_, self.proy.subcarpeta))
-                          if dir_ else "", t["comando"])
+                          if dir_ else "", o.get("inicio", "") + t["comando"])
         spec["path"] = copia.caminos(self.proy, dir_) if dir_ else []
         base.poner(self.id, estado="corriendo")
         self.avisar("corriendo en %s" % pc.nombre)
@@ -241,19 +241,29 @@ class Ejecutor:
         return p
 
     def _foto(self):
-        archivos_, carpetas_ = {}, set()
-        fuera = set(copia.NUNCA)
-        for d, carpetas, archivos in os.walk(self.proy.raiz):
-            carpetas[:] = [x for x in carpetas if x not in fuera]
-            rel = os.path.relpath(d, self.proy.raiz)
-            carpetas_ |= {os.path.normpath(os.path.join(rel, x)) for x in carpetas}
-            for a in archivos:
-                try:
-                    s = os.lstat(os.path.join(d, a))
-                    archivos_[os.path.normpath(os.path.join(rel, a))] = s.st_mtime_ns, s.st_size
-                except OSError:
-                    pass
-        return archivos_, carpetas_
+        """({archivo: cómo está}, {carpetas}) de lo que se copia. Lo demás no se mira: allá hay otro propio."""
+        archivos, carpetas, saltea = {}, set(), copia.saltea(self.proy)
+        raiz = str(self.proy.raiz)
+        pila = [raiz]
+        while pila:
+            try:
+                with os.scandir(pila.pop()) as entradas:
+                    for x in entradas:
+                        ruta, es_carpeta = x.path[len(raiz) + 1:], x.is_dir(follow_symlinks=False)
+                        if saltea(ruta + "/" * es_carpeta):
+                            continue
+                        if es_carpeta:
+                            carpetas.add(ruta)
+                            pila.append(x.path)
+                            continue
+                        try:
+                            s = x.stat(follow_symlinks=False)
+                            archivos[ruta] = s.st_mtime_ns, s.st_size, s.st_mode
+                        except OSError:         # se borró mientras miraba
+                            pass
+            except OSError:
+                pass
+        return archivos, carpetas
 
     def _vivo(self, pc, n, parar, antes):
         """Vuelve a copiar cuando cambia algo, para trabajar con recarga automática.
@@ -261,17 +271,27 @@ class Ejecutor:
         Allá solo se borra lo que se borró acá: lo que creó el servidor (su base, lo que
         compiló) tiene que quedar.
         """
+        archivos, carpetas, dicho = set(antes[0]), antes[1], None       # lo que pudo haber llegado allá
         while not parar.wait(1):
             ahora = self._foto()
-            if ahora != antes:
-                try:
-                    copia.llevar(pc, self.proy, n, borrar=False)
-                    if antes[0].keys() - ahora[0].keys() or antes[1] - ahora[1]:
-                        copia.borrar_alla(pc, self.proy, n, antes[0].keys() - ahora[0].keys(), antes[1] - ahora[1])
-                    antes = ahora
-                    self.avisar("cambios copiados a %s" % pc.nombre)
-                except (red.Perdida, Error, subprocess.TimeoutExpired) as e:
-                    self.avisar(str(e))
+            sobran = archivos - ahora[0].keys(), carpetas - ahora[1]
+            if ahora == antes and not any(sobran):
+                continue
+            try:
+                if any(sobran):         # primero: donde había una carpeta puede ir un archivo
+                    copia.borrar_alla(pc, self.proy, n, *sobran)
+                archivos, carpetas = archivos | ahora[0].keys(), carpetas | ahora[1]
+                copia.llevar(pc, self.proy, n, parar.is_set, borrar=False)
+                despues = self._foto()  # lo que apareció mientras copiaba también pudo haber ido
+                archivos, carpetas = ahora[0].keys() | despues[0].keys(), ahora[1] | despues[1]
+                antes, dicho = ahora, None
+                self.avisar("cambios copiados a %s" % pc.nombre)
+            except copia.Cortada:       # terminó la tarea
+                return
+            except (red.Perdida, Error) as e:
+                if str(e) != dicho:
+                    dicho = str(e)
+                    self.avisar(dicho)
 
     def correr(self):
         """Devuelve el código de salida del comando."""
