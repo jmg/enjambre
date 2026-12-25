@@ -117,7 +117,10 @@ class Ejecutor:
 
     def _copiar(self, pc, t, c):
         """La primera parte que llega copia y prepara; las demás esperan y usan lo mismo."""
-        with c["candado"]:
+        while not c["candado"].acquire(timeout=0.5):
+            if self.cortar():
+                raise Cancelada
+        try:
             if c["rota"]:
                 raise c["rota"]
             if c["lista"]:
@@ -127,6 +130,8 @@ class Ejecutor:
             except (red.Perdida, Error) as e:
                 c["rota"] = e
                 raise
+        finally:
+            c["candado"].release()
 
     def _copiar_ya(self, pc, t, c):
         solas = base.hubo_cortes(pc.tolerancia + 30) and base.huerfanas(
