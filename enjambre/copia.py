@@ -189,11 +189,14 @@ def borrar_copia(pc, proy, n):
 def llevar(pc, proy, n, cortar=None, avisar=None, borrar=True):
     """Deja la copia igual a lo de acá. Con borrar=False conserva lo que se haya creado allá."""
     destino, avisar = carpeta(proy, n), avisar or (lambda texto: None)
+    # Lo que se deja de copiar, --delete no lo borra: si cambian las reglas, la copia se hace de cero.
+    lugar, reglas = shlex.quote(os.path.dirname(destino)), _huella(os.fsencode("\n".join(filtros(proy))))
     try:
         codigo, salida, error = _rsync(pc, [
             *(["--delete", "--ignore-errors"] if borrar else []), "--stats", "--chmod=u+rwX",
             # LC_ALL: los errores se reconocen por su texto en inglés.
-            "--rsync-path=export LC_ALL=C; mkdir -p %s && chmod 700 %s && rsync" % (shlex.quote(destino), COPIAS),
+            "--rsync-path=export LC_ALL=C; [ \"$(cat %s/reglas 2>/dev/null)\" = %s ] || rm -rf %s; mkdir -p %s && "
+            "echo %s > %s/reglas && chmod 700 %s && rsync" % (lugar, reglas, lugar, shlex.quote(destino), reglas, lugar, COPIAS),
             *filtros(proy), "%s/" % proy.raiz, "%s:%s/" % (pc.ssh, destino)], cortar, avisar)
     except SinLugar:
         if borrar:                  # que no le quede el disco lleno con una copia a medias

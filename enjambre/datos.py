@@ -57,6 +57,20 @@ class Caida(red.Perdida):
     """Se cortó la carpeta mientras la usaba una tarea."""
 
 
+def _revisado(texto):
+    """Cada dato con su tipo, como red.revisada: lo contesta otra PC."""
+    try:
+        d = json.loads(texto)
+        if len(d) == 2:
+            error = OSError(int(d[0]), str(d[1])[:200])
+        else:
+            marca, libre, total = d
+            return str(marca), int(libre), int(total)
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        raise red.Perdida("contestó algo que no entiendo")
+    raise error
+
+
 def mirar(pc, nueva=""):
     """(marca, libre, total) de la carpeta de esa PC. Con `nueva`, le deja esa marca si no tenía.
     Levanta Perdida si no contesta y OSError si allá no se puede."""
@@ -69,11 +83,9 @@ def mirar(pc, nueva=""):
         except subprocess.TimeoutExpired:
             p.kill()                    # sin esperarlo: puede estar trabado
             raise red.Perdida("no contestó en %d s" % ESPERA)
-        visto = [json.loads(x[5:]) for x in salida.splitlines() if x.startswith("VISTO")]
-        if visto and len(visto[0]) == 2:
-            raise OSError(*visto[0])
+        visto = [x[5:] for x in salida.splitlines() if x.startswith("VISTO")][-1:]
         if visto:
-            return visto[0]
+            return _revisado(*visto)
         error = (error.strip().splitlines() or ["no contestó"])[-1][:200]
         if vez == 3 or p.returncode != 255 or any(x in error for x in red.SIN_VUELTA + red.APAGADA):
             raise red.Rechazo(error)

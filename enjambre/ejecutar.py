@@ -438,4 +438,4 @@ def desde_base(id_):
     if not raiz.is_dir():
         base.poner(id_, estado="error", termino=time.time(), nota="ya no existe la carpeta")
         raise Error("Ya no existe %s." % raiz)
-    return Ejecutor(id_, config.proyecto(raiz / t["subcarpeta"], raiz))
+    return Ejecutor(id_, config.proyecto(raiz / t["subcarpeta"], raiz, not t["opciones"].get("sin_copiar")))

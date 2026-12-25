@@ -9,5 +9,7 @@ mkdir -p "$HOME/.local/bin"
 if [ -e "$destino" ] && [ ! -L "$destino" ]; then echo "Ya hay un $destino que no es de acá. No lo piso."; exit 1; fi
 ln -sfn "$aca/bin/enjambre" "$destino"
 echo "Listo: $destino"
-case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) echo "Agregá ~/.local/bin al PATH." ;; esac
+case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) 
+  echo "Para que ande el comando, cerrá sesión y volvé a entrar. O ahora mismo, en esta terminal:"
+  echo '  export PATH="$HOME/.local/bin:$PATH"' ;; esac
 "$destino" estado

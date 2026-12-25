@@ -99,10 +99,14 @@ def _leer():
 def guardar(c):
     DIR_CONFIG.mkdir(parents=True, exist_ok=True)
     os.chmod(DIR_CONFIG, 0o700)     # quien escriba acá corre comandos en todas las PCs
+    for seccion in c.sections():
+        for opcion, valor in c[seccion].items():
+            if re.search(r"[\x00-\x08\x0b-\x1f\x7f\x85\u2028\u2029]", valor):      # un \r se volvería a leer como otra línea
+                raise Error("«%s» de [%s] tiene un carácter que no se ve, y así no lo guardo." % (opcion, seccion))
     nuevo = ARCHIVO.with_suffix(".tmp")
     with open(nuevo, "w", encoding="utf-8") as f:
         f.write("# PCs de enjambre. Se puede editar a mano; las opciones están en el README.\n"
-                "# «enjambre pc» lo vuelve a escribir entero: los comentarios que agregues se pierden.\n\n")
+                "# «enjambre pc» y «enjambre datos» lo vuelven a escribir entero: los comentarios que agregues se pierden.\n\n")
         c.write(f)
     nuevo.replace(ARCHIVO)
 
@@ -163,6 +167,8 @@ def disco():
 
 
 def poner_datos(nombre, ruta, marca, solo_leer):
+    if not re.fullmatch("[0-9a-f]{32}", marca):     # la contesta la otra PC
+        raise Error("La marca que hay en %s de %s no la puso enjambre. Borrá su archivo .enjambre-datos y repetí." % (ruta, nombre))
     c = _leer()
     for seccion in c.sections():
         for x in ("datos", "datos_id", "datos_solo_leer"):
@@ -216,7 +222,7 @@ class Proyecto:
         return [x.strip() for x in self.opciones.get(nombre, "").split(",") if x.strip()]
 
 
-def proyecto(desde=None, raiz=None):
+def proyecto(desde=None, raiz=None, copiar=True):
     aca = Path(desde or os.getcwd()).resolve()
     if raiz:
         base = Path(raiz).resolve()
@@ -233,9 +239,9 @@ def proyecto(desde=None, raiz=None):
             if f.exists() and f.lstat().st_uid not in (0, os.getuid()):     # como uno plantado en /tmp
                 raise Error("%s es de otro usuario, y sus comandos correrían como vos. Si confiás: --raiz %s" % (f, base))
     casa = Path.home().resolve()
-    if base == casa or base in casa.parents:
+    if copiar and (base == casa or base in casa.parents):
         raise Error("La carpeta a copiar sería %s entera. Entrá a la carpeta del proyecto." % base)
-    if not raiz and not (base / ARCHIVO_PROYECTO).exists() and not (base / ".git").exists():
+    if copiar and not raiz and not (base / ARCHIVO_PROYECTO).exists() and not (base / ".git").exists():
         hijos = [d for d in base.iterdir() if d.is_dir() and not d.is_symlink() and os.access(d, os.X_OK)]
         if sum((d / ".git").exists() for d in hijos) > 3 or (
                 len(hijos) > 40 and not any((base / m).exists() for m in MARCAS)):

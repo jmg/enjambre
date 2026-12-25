@@ -1878,6 +1878,16 @@ def t_copia_disco_lleno_instalando():
     igual(en_pc("e", "find ~/enjambre-copias -name pesado"), "", "quedó ocupando el disco")
 
 
+def t_copia_cambian_las_reglas():
+    """Lo que se saca de incluir, o se suma a excluir, no puede quedar en la copia de antes."""
+    c = Caso("reglas", pcs="a", archivos={".env": "S=1 ", "llave.pem": "CLAVE ", "x": "x",
+                                          ".enjambre.ini": "[proyecto]\nincluir = .env\npreparar = echo v >> ~/veces-reglas\n"})
+    ver = lambda: c("correr", "--cpus", "1", "cat .env llave.pem x 2>/dev/null; true")[1]     # noqa: E731
+    igual((ver(), ver(), en_pc("a", "cat ~/veces-reglas")), ("S=1 CLAVE x", "S=1 CLAVE x", "v"))
+    c.escribir(".enjambre.ini", "[proyecto]\nexcluir = *.pem\npreparar = echo v >> ~/veces-reglas\n")
+    igual((ver(), en_pc("a", "grep -rl CLAVE ~/enjambre-copias/*reglas* || true")), ("x", ""))
+
+
 def t_copia_irse_de_golpe():
     """Con dos Ctrl-C seguidos, o si cierran la terminal, no queda un rsync borrando lo de la corrida siguiente."""
     red = Wifi("d", mbs=2)

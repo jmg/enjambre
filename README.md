@@ -7,7 +7,7 @@ other machines. The commands and docs are in Spanish.*
 
 ![enjambre tests reparte seis partes entre tres PCs](docs/tests.png)
 
-- **En las otras PCs no se instala nada.** Alcanza con SSH, Python 3.8 o más nuevo y `rsync`.
+- **De enjambre no se instala nada en las otras PCs.** Alcanza con SSH, Python 3.8 o más nuevo y `rsync`.
 - **Elige sola la PC más libre**, por CPU, memoria y GPU.
 - **Aguanta cortes de Wi-Fi.** La tarea sigue corriendo y la salida continúa donde iba.
 - **Comparte una carpeta y modelos de IA** entre las PCs: [`enjambre datos`](#una-carpeta-compartida) y
@@ -27,7 +27,11 @@ cd enjambre
 ./instalar.sh
 ```
 
-Deja el comando en `~/.local/bin`, sin `sudo`. Después sumá cada PC:
+Deja el comando en `~/.local/bin`, sin `sudo`. Es un enlace a esta carpeta, así que no la borres. Para actualizar,
+`git pull` acá.
+
+En cada una de las otras PCs hace falta `sudo apt install openssh-server rsync`. Si nunca usaste claves de SSH, creá la
+tuya con `ssh-keygen`. Después sumá cada PC:
 
 ```bash
 ssh-copy-id ana@192.168.0.20
@@ -39,8 +43,11 @@ enjambre pc agregar notebook --ssh ana@192.168.0.20
 
 ## Ejemplos
 
-Todo se corre desde la carpeta del proyecto. La primera vez copia el proyecto e instala sus dependencias; después
-viajan solo los cambios.
+Todo se corre desde la carpeta del proyecto. La primera vez copia el proyecto e instala sus dependencias en las otras
+PCs; después viajan solo los cambios.
+
+Los programas que usa cada tarea (Node, Blender, ffmpeg) tienen que estar en todas las PCs, también en la tuya. Para
+Python, además, `python3-venv`. `enjambre pc probar PC` muestra varios. Si a una le falta algo: `enjambre pc pausar PC`.
 
 **Repartir los tests.** Reconoce Vitest, Jest, Playwright, `node --test`, pytest y Go. Los demás corren enteros en la
 PC más libre.
@@ -219,9 +226,10 @@ porque lo que sigue es parte del comando: `enjambre correr --en notebook make te
 El proyecto va a `~/enjambre-copias/` de la otra PC, en una carpeta que solo lee ese usuario. Nunca escribe en los
 proyectos que esa PC ya tenga. En la PC propia, corre en la carpeta de siempre.
 
-**Las dependencias se instalan en cada PC una vez**, y de nuevo si cambian o si cambia la versión de Python o de Node.
-Reconoce npm, yarn, pnpm, `requirements*.txt` y `pyproject.toml`. Con uv, Poetry u otra cosa, usá `preparar`. Si en una
-PC no se pueden instalar, la tarea va a otra.
+**Las dependencias se instalan una vez en cada una de las otras PCs**, y de nuevo si cambian o si cambia la versión de
+Python o de Node. Reconoce npm, yarn, pnpm, `requirements*.txt` y `pyproject.toml`. Con uv, Poetry u otra cosa, usá
+`preparar`. Si en una PC no se pueden instalar, la tarea va a otra. En la tuya no instala nada: el proyecto ya tiene que
+andar ahí.
 
 **No se copian** `node_modules`, los entornos virtuales de Python, `.git` ni los `.env` (sí `.env.example` y
 `.env.test`). Otros archivos con claves, como un `.pem`, sí se copian si están en el proyecto: sumalos a `excluir`.
@@ -274,7 +282,8 @@ Por PC, en `~/.config/enjambre/config.ini`:
 
 | Qué pasa | Qué hacer |
 |---|---|
-| `Permission denied` o `Host key verification failed` | Tiene que entrar sin preguntar nada: `ssh-copy-id PC` y `ssh PC true` |
+| `Permission denied` o `Host key verification failed` | Tiene que entrar sin preguntar nada: `ssh-copy-id PC` y `ssh PC true`. Si tu clave tiene contraseña: `ssh-add` |
+| `command not found` en algunas partes | A esa PC le falta el programa. Instalalo, o `enjambre pc pausar PC` |
 | No encuentra un programa que en esa PC está | Lo carga tu `.bashrc`, que por SSH no se lee entero. Cargalo con `antes`. Con nvm no hace falta |
 | Algo falla allá y acá no | Suele ser que no se copian `.env` ni `.git`. `incluir = .env, .git` |
 | Actualizaste enjambre desde la 0.3 | Las copias viejas quedaron en `~/.enjambre/proyectos` de cada PC. Podés borrarlas |

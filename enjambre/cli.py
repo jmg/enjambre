@@ -99,8 +99,8 @@ def comando_de(partes):
     else:           # sin comillas, o de una palabra, lo que sigue es del comando. Estas no se pueden perder callado
         for x in partes[1:]:
             if x in ("--datos", "--datos-escribir", "--una-vez"):
-                raise Error("%s va antes del comando: %s %s\nSi es una opción del comando, poné -- adelante: -- %s"
-                            % (x, x, shlex.join(p for p in partes if p != x), shlex.join(partes)))
+                raise Error("Con %s, poné el comando entre comillas: enjambre correr %s %s\nSi es una opción del comando, "
+                            "poné -- adelante: -- %s" % (x, shlex.quote(" ".join(p for p in partes if p != x)), x, shlex.join(partes)))
     if not "".join(partes).strip():
         raise Error("Falta el comando.")
     return partes[0] if len(partes) == 1 else shlex.join(partes)
@@ -196,7 +196,7 @@ def puertos_libres(puertos):
 
 def c_correr(a):
     opciones_atras(a)
-    proy = config.proyecto(raiz=a.raiz)
+    proy = config.proyecto(raiz=a.raiz, copiar=not a.sin_copiar)
     rec, op = recursos(a, proy)
     op["sin_copiar"] = a.sin_copiar
     op["puertos"] = [_puerto(x) for x in a.puerto or []]
@@ -444,7 +444,11 @@ def c_datos(a):
 
 def c_panel(a):
     from .panel import servir
-    servir(a.puerto)
+    try:
+        servir(a.puerto)
+    except OSError as e:
+        raise Error("No puedo usar el puerto %d de esta PC (%s). Con otro: enjambre panel --puerto %d" % (
+            a.puerto, "ya está en uso: ¿hay otro panel abierto?" if e.errno == errno.EADDRINUSE else e.strerror, a.puerto + 1))
     return 0
 
 
@@ -477,8 +481,12 @@ def c_pc(a):
         print("Agregada. La pruebo:")
         return probar(config.buscar_pc(a.nombre))
     if a.accion == "quitar":
+        pc = config.buscar_pc(a.nombre)
         config.quitar_pc(a.nombre)
-        print("Quitada de la lista. En esa PC no se borró nada.")
+        print("Quitada de la lista. " + ("En esa PC no se borró nada." if not pc.local else
+              "Era esta PC. Para que vuelva, sumá una línea [pc %s] a %s" % (pc.nombre, config.ARCHIVO)))
+        if pc.datos_id:
+            print("Tenía la carpeta compartida. Si sigue en ~/datos: enjambre datos soltar")
     elif a.accion in ("pausar", "activar"):
         c = config._leer()
         c["pc " + config.buscar_pc(a.nombre).nombre]["activa"] = "yes" if a.accion == "activar" else "no"
@@ -489,6 +497,9 @@ def c_pc(a):
     return 0
 
 
+COMUNES = "rsync", "node", "npm", "docker", "blender", "ffmpeg", "go", "cargo"
+
+
 def probar(pc):
     try:
         m = red.medir(pc)
@@ -496,7 +507,10 @@ def probar(pc):
         falta = "python3" in str(e) and not isinstance(e, red.Rechazo)
         print("✗ Entra, pero falta Python 3.8 o más nuevo: sudo apt install python3" if falta else "✗ No contesta: %s" % e)
         if not pc.local and not falta:
-            print("  Tiene que entrar sin contraseña: ssh-copy-id %s, y después ssh %s true" % (pc.ssh, pc.ssh))
+            entrar = shlex.join([*pc.opciones, pc.ssh])
+            print("  Tiene que entrar sin preguntar nada: ssh-copy-id %s, y después ssh %s true. Si pide la contraseña de tu clave: "
+                  "ssh-add" % (entrar, entrar) if any(x in str(e) for x in red.SIN_VUELTA) else
+                  "  Fijate que esté prendida, en la misma red y con SSH. Si no lo tiene: sudo apt install openssh-server")
             print("  Cuando entre: enjambre pc probar %s" % pc.nombre)
         return 1
     for otra in config.pcs(todas=True):
@@ -513,16 +527,18 @@ def probar(pc):
     print("%s GPU: %s" % ("✓" if m["gpus"] else "-", ", ".join(g["nombre"] for g in m["gpus"]) or "ninguna NVIDIA"))
     salida = []
     red.correr(pc, {"uid": "prueba%x" % time.time_ns(), "dir": "", "login": not pc.local, "antes": pc.antes,
-                    "limite": 20, "cpus": 0, "cmd": "for p in rsync node npm docker blender ffmpeg go cargo; do "
-                    "command -v $p >/dev/null && echo $p; done; true"}, lambda c, d: salida.append(d))
-    hay = b"".join(salida).decode().split()
+                    "limite": 20, "cpus": 0, "cmd": "for p in %s; do command -v $p >/dev/null && echo $p; done; true"
+                    % " ".join(COMUNES)}, lambda c, d: salida.append(d))
+    hay = [x for x in b"".join(salida).decode("utf-8", "replace").split() if x in COMUNES]
     falta_rsync = not pc.local and "rsync" not in hay
     print("%s Programas: %s" % ("✗" if falta_rsync else "✓", ", ".join(hay) or "ninguno de los comunes"))
     if falta_rsync:
         print("  Falta rsync, sin eso no se puede copiar: sudo apt install rsync")
     if not pc.local:
         inicio = time.monotonic()
-        subprocess.run(red.ssh(pc) + [pc.ssh, "true"], stdin=subprocess.DEVNULL, timeout=20)
+        habla = subprocess.run(red.ssh(pc) + [pc.ssh, "true"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=20).stdout
+        if habla:
+            print("✗ Imprime algo al entrar por SSH, y así no se puede copiar: suele ser un echo en su ~/.bashrc")
         vacio = time.monotonic() - inicio
         bloque = os.urandom(1 << 20) * 24
         inicio = time.monotonic()
@@ -535,7 +551,7 @@ def probar(pc):
                       "después van solo los cambios" % ("✓" if v > 3 else "-", v, vacio, 100 / v))
         except subprocess.TimeoutExpired:
             print("- Red: menos de 1 MB/s, la primera copia de cada proyecto va a tardar")
-    return 1 if falta_rsync else 0
+    return 1 if falta_rsync or not pc.local and habla else 0
 
 
 def c_limpiar(a):
@@ -571,6 +587,7 @@ def armar():
     p = argparse.ArgumentParser(prog="enjambre", description=AYUDA, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--version", action="version", version="enjambre " + VERSION)
     s = p.add_subparsers(dest="que", metavar="ORDEN", required=True)
+    p.ordenes = s.choices
 
     def comunes(q):
         q.add_argument("--en", metavar="PC", help="solo en esa PC")
@@ -668,7 +685,14 @@ def armar():
 
 
 def main(argv=None):
-    a = armar().parse_args(gpu_sola(sys.argv[1:] if argv is None else argv))
+    argv = sys.argv[1:] if argv is None else argv
+    if not argv:
+        armar().print_help()
+        return 0
+    if re.match("[a-z]", argv[0]) and argv[0] not in armar().ordenes:
+        print("enjambre: no conozco «%s». Con enjambre --help están todas las órdenes." % config.sin_control(argv[0]), file=sys.stderr)
+        return 2
+    a = armar().parse_args(gpu_sola(argv))
     try:
         return a.f(a)
     except Error as e:

@@ -160,14 +160,28 @@ class Datos(unittest.TestCase):
 
     def test_config_y_montaje(self):
         self.assertRaises(Error, config.disco)
-        config.poner_datos("b", "/vieja", "m0", True)
-        config.poner_datos("a", "/mis datos", "m1", False)
+        config.poner_datos("b", "/vieja", "0" * 32, True)
+        config.poner_datos("a", "/mis datos", "1" * 32, False)
         self.assertEqual([(p.nombre, p.datos, p.datos_id) for p in config.pcs(True)],
-                         [("aca", "", ""), ("a", "/mis datos", "m1"), ("b", "", "")])
+                         [("aca", "", ""), ("a", "/mis datos", "1" * 32), ("b", "", "")])
         linea = "ana@a:%s/. %s/datos fuse.sshfs %s,nosuid,user_id=1000 0 0\n"
         for origen, modo, espero in (("/mis\\040datos", "rw", str(self.d / "datos")), ("/mis\\040datos", "ro", ""), ("/otra", "rw", "")):
             (self.d / "montajes").write_text("proc /proc proc rw 0 0\n" + linea % (origen, self.d, modo))
             self.assertEqual(config.pcs()[0].datos, espero)
+
+    def test_la_otra_pc_no_escribe_en_la_configuracion(self):
+        """Un \\r en la marca se volvía a leer como líneas nuevas: con eso agregaba una PC local con su «antes»."""
+        antes = (self.d / "config.ini").read_text()
+        mala = "0" * 32 + "\r[pc zzz]\rantes = id\r"
+        for marca in (mala, "0" * 33, ""):
+            self.assertRaises(Error, config.poner_datos, "a", "/d", marca, False)
+        c = config._leer()
+        c["pc a"]["antes"] = mala
+        self.assertRaises(Error, config.guardar, c)
+        self.assertEqual((self.d / "config.ini").read_text(), antes)
+        for texto in ("[1]", '["x", "y", "z"]', "{}", "7", "[" * 5000, '["x", "y"]'):
+            self.assertRaises(red.Perdida, datos._revisado, texto)
+        self.assertRaises(OSError, datos._revisado, '[2, "no"]')
 
     def test_orden_sshfs(self):
         orden = datos.orden_sshfs(PC("a", "ana@a", ["-o", "Ciphers=x,y"], tolerancia=60, datos="/mis datos"), "/p")
