@@ -763,11 +763,12 @@ def t_raro_solo_esta_pc():
     cod, o, e = c("tests", "--cpus", "1", "--partes", "2", "--traer", "cob")
     igual(cod, 0, o + e)
     igual(len(list(c.p.glob("enjambre-resultados/*/parte-2/cob/*"))) > 0, True, o)
-    p = c.abrir("correr", "--cpus", "1", "sleep 6543")
-    hasta(lambda: subprocess.run(["pgrep", "-f", "^sleep 6543"], stdout=subprocess.DEVNULL).returncode == 0, que="arrancar")
+    dormir = "sleep 6543.%d" % os.getpid()      # en esta PC puede haber otra prueba corriendo
+    p = c.abrir("correr", "--cpus", "1", dormir)
+    hasta(lambda: subprocess.run(["pgrep", "-f", "^" + dormir], stdout=subprocess.DEVNULL).returncode == 0, que="arrancar")
     p.kill()
     p.communicate()
-    hasta(lambda: subprocess.run(["pgrep", "-f", "^sleep 6543"], stdout=subprocess.DEVNULL).returncode, 15, "que muera")
+    hasta(lambda: subprocess.run(["pgrep", "-f", "^" + dormir], stdout=subprocess.DEVNULL).returncode, 15, "que muera")
 
 
 def t_raro_una_sola_pc_vuelve_tarde():
