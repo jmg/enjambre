@@ -97,7 +97,8 @@ def guardar(c):
     os.chmod(DIR_CONFIG, 0o700)     # quien escriba acá corre comandos en todas las PCs
     nuevo = ARCHIVO.with_suffix(".tmp")
     with open(nuevo, "w", encoding="utf-8") as f:
-        f.write("# PCs de enjambre. Se puede editar a mano; las opciones están en el README.\n\n")
+        f.write("# PCs de enjambre. Se puede editar a mano; las opciones están en el README.\n"
+                "# «enjambre pc» lo vuelve a escribir entero: los comentarios que agregues se pierden.\n\n")
         c.write(f)
     nuevo.replace(ARCHIVO)
 

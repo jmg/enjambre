@@ -880,6 +880,95 @@ def t_seguro_pc_que_contesta_mal():
         igual((cod, o), (0, "sim-b\n"), e)
 
 
+def t_partir_vivo_como_aca():
+    """--vivo: lo que no se copia ni se mira ni se borra allá, y lo demás queda igual que acá."""
+    c = Caso("vivo4", archivos={"Cargo.toml": "", ".enjambre.ini": "[proyecto]\nexcluir = datos\npreparar = no\n", "datos/base.db": "aca",
+                                "target/app": "aca", ".env": "A=1", "cosa/x": "1", "borrame": "1", "s.sh": "echo ok", "v1/x": "v1", "v2/x": "v2"})
+    for enlace in ("actual", "otro"):
+        (c.p / enlace).symlink_to("v1")
+    p = c.abrir("correr", "--cpus", "1", "--en", "sim-b", "--vivo", "mkdir datos target; echo alla | tee datos/base.db > target/app; "
+                "pwd > ~/donde-vivo4; while sleep 0.2; do :; done")
+    donde = hasta(lambda: en_pc("b", "cat ~/donde-vivo4"), que="arrancar")
+    time.sleep(2)
+    shutil.rmtree(c.p / "datos")
+    shutil.rmtree(c.p / "target")
+    c.escribir(".env", "A=2")
+    time.sleep(3)
+    registro = c.dir / "datos/registros/1.log"
+    assert "cambios copiados" not in registro.read_text(), registro.read_text()
+    os.unlink(c.p / "actual")
+    (c.p / "actual").symlink_to("v2")
+    for x in ("otro", "borrame"):
+        os.unlink(c.p / x)
+    os.chmod(c.p / "s.sh", 0o755)
+    shutil.rmtree(c.p / "cosa")
+    c.escribir("cosa", "archivo")
+    ver = "cd '%s' && cat actual/x cosa && ./s.sh && ls" % donde
+    espero = "v2archivook actual Cargo.toml cosa datos s.sh target v1 v2".split()
+    hasta(lambda: sorted(en_pc("b", ver).split()) == sorted(espero), que="que quede como acá: " + en_pc("b", ver) + registro.read_text())
+    igual(en_pc("b", "cd '%s' && cat datos/base.db target/app" % donde), "alla\nalla")
+    p.send_signal(signal.SIGINT)
+    p.communicate(timeout=20)
+
+
+def t_partir_pytest_los_mismos_tests():
+    """Los que junta pytest solo, y no los que se llaman test_*.py. Rojo si no corrió ninguno."""
+    archivos = {"requirements.txt": "pytest==8.3.4\n", "pytest.ini": "[pytest]\npython_files = tests.py test_*.py\nnorecursedirs = viejo\n"
+                "addopts = -p no:cacheprovider --doctest-glob=*.rst\n", "uso.rst": ">>> print('DOCTEST')\nDOCTEST\n",
+                "conftest.py": "def pytest_collection_modifyitems(items):\n    items.reverse()\n",
+                "app/tests.py": "def test_roto():\n    assert not 'ESTE-FALLA'\n", "viejo/test_no.py": "assert 0"}
+    for i in range(4):
+        archivos["app/test_%d.py" % i] = "def test_x%d(): pass\n" % i
+    c = Caso("pytest2", archivos=archivos)
+    base = ["tests", "--cpus", "1", "--partes", "3", "--todo", "--", "-v"]
+    cod, o, e = c(*base)
+    igual(cod, 1, o + e)
+    igual(sorted(re.findall(r"\| (\S+)::\S+ (PASSED|FAILED)", o)), sorted(
+        [("app/test_%d.py" % i, "PASSED") for i in range(4)] + [("uso.rst", "PASSED"), ("app/tests.py", "FAILED")]), o)
+    cod, o, e = c(*base, "-k", "test_x2")
+    assert cod == 0 and "3 de 3 partes bien" in o and o.count("no corrió ningún test") == 2, (cod, o, e)
+    cod, o, e = c(*base, "-k", "nada_se_llama_asi")
+    assert cod == 1 and "No corrió ningún test" in o, (cod, o, e)
+    igual("".join(en_pc(x, "find /tmp -name 'enjambre_parte*' -user dev") for x in "ab"), "", "quedó el complemento")
+
+
+def t_partir_tests_que_no_corren():
+    """Los tests los genera pretest, y sin .git no los genera: todo «bien» sin correr nada."""
+    c = Caso("vacio", archivos={"package.json": '{"scripts":{"pretest":"[ ! -d .git ] || cp -r src gen","test":"node --test gen/*.js"}}'})
+    for i in range(3):
+        c.escribir("src/t%d.test.js" % i, "require('node:test')('x',()=>{})")
+    cod, o, e = c("tests", "--cpus", "1", "--partes", "3")
+    assert cod == 1 and ".git" in o, (cod, o, e)
+    (c.p / ".git/algo").write_text("x")
+    c.escribir(".enjambre.ini", "[proyecto]\nincluir = .git\n")
+    cod, o, e = c("tests", "--cpus", "1", "--partes", "3")
+    assert cod == 0 and "3 de 3 partes bien" in o, (cod, o, e)
+
+
+def t_partir_ordenes():
+    c = Caso("ordenes", archivos={"x": "x", "e.blend": "x", ".enjambre.ini": "[proyecto]\ntraer = coverage\n"})
+    basta = ["--cpus", "1", "--memoria", "50M"]
+    cod, o, e = c("correr", *basta, "--sin-copiar", "echo hola; ls")
+    igual((cod, o.split()[0]), (0, "hola"), e)
+    igual(c("correr", *basta, "--sin-copiar", "--traer", "y", "true")[0], 2)
+    cod, o, e = c("partir", "--frenar", "--partes", "2", *basta, "[ {parte} = 1 ] && sleep 60; sleep 2; exit 5")
+    igual(cod, 5, o + e)
+    for pc in "ab":
+        en_pc(pc, "mkdir -p ~/bin2; printf '#!/bin/bash\\nfor i in 1 2 3; do echo x > \"render/cuadro_000$i.png\"; done; mkdir -p otra; echo x > otra/y\\n' "
+                  "> ~/bin2/blender; chmod +x ~/bin2/blender")
+    cfg = c.dir / "cfg/config.ini"
+    cfg.write_text(cfg.read_text().replace("tolerancia", "antes = export PATH=~/bin2:$PATH\ntolerancia"))
+    cod, o, e = c("blender", "e.blend", "--cuadros", "1-3", "--traer", "otra", *basta)
+    igual((cod, len(list((c.p / "render").iterdir())), (c.p / "otra/y").exists()), (0, 3, True), o + e)
+    igual(c("correr", *basta, "--en", "sim-a", "pwd > ~/donde-ordenes")[0], 0)
+    donde = "ls -d \"$(cat ~/donde-ordenes)\""
+    assert en_pc("a", donde)
+    c("pc", "pausar", "sim-a")
+    cod, o, e = c("limpiar", "--copias")
+    assert cod == 0 and "sim-a: borrada" in o, (cod, o, e)
+    igual(en_pc("a", donde), "", "quedó la copia en la PC en pausa")
+
+
 def t_zz_pc_apagada_y_congelada():
     """Primero se congela c (sin cerrar la conexión); después se apaga."""
     c = Caso("caida", pcs="cd", archivos={"x": "x"}, tolerancia=12, ajustes={"c": "preferencia = 50\n"})
