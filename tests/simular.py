@@ -11,6 +11,7 @@ import random
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -801,7 +802,6 @@ def t_raro_misma_pc_dos_veces():
 
 
 def t_raro_puerto_ocupado():
-    import socket
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
     s.listen()
@@ -878,6 +878,37 @@ def t_seguro_pc_que_contesta_mal():
         assert "sim-b" in o, (malo[:30], cod, o, e)
         cod, o, e = sin_traza(c, "correr", "--cpus", "1", "--memoria", "50M", "hostname")
         igual((cod, o), (0, "sim-b\n"), e)
+
+
+def t_cola_se_pierde_una_hermana():
+    """La parte que vuelve a empezar no copia encima de la carpeta donde otra del grupo sigue corriendo."""
+    c = Caso("hermana", pcs="a", archivos={"x": "x"}, tolerancia=10)
+    p = c.abrir("partir", "--cpus", "1", "--memoria", "50M", "--partes", "2", "--todo",
+                "if [ {parte} = 1 ]; then echo MIO > mio.txt; until [ -e ~/hermana-2 ]; do sleep 0.2; done; cat mio.txt; "
+                "elif [ -e ~/hermana ]; then ls; touch ~/hermana-2; else touch ~/hermana; exec -a hermana-sleep sleep 99; fi")
+    hasta(lambda: en_pc("a", "pgrep -f ^hermana-sleep"), que="arrancar la 2")
+    time.sleep(1)
+    en_pc("a", "kill -9 $(ps -o ppid= -p $(pgrep -f ^hermana-sleep | head -1))")
+    o, e = p.communicate(timeout=con_carga(100))
+    igual((p.returncode, sorted(re.findall(r"\| (.*)", o.decode()))), (0, ["MIO", "x"]), o.decode() + e.decode())
+
+
+def t_cola_matan_al_que_abrio_el_puerto():
+    """El túnel no puede quedar vivo con el puerto ocupado."""
+    c = Caso("matatunel", pcs="b", archivos={"x": "x"}, tolerancia=12)
+    puerto = 10000 + os.getpid() % 9000
+    opciones = ("--cpus", "1", "--memoria", "50M", "--puerto", "%d:3200" % puerto)
+    p = c.abrir("correr", *opciones, "sleep 99")
+
+    def abierto():
+        with socket.socket() as s:
+            return s.connect_ex(("127.0.0.1", puerto)) == 0
+    hasta(abierto, que="abrir el puerto")
+    p.kill()
+    p.communicate()
+    hasta(lambda: not abierto(), 30, "que se cierre el puerto")
+    cod, o, e = c("correr", *opciones, "echo anda")
+    igual((cod, o), (0, "anda\n"), e)
 
 
 def t_zz_pc_apagada_y_congelada():
