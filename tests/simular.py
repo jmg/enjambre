@@ -1800,7 +1800,8 @@ def t_partir_pytest_los_mismos_tests():
     assert cod == 0 and "3 de 3 partes bien" in o and o.count("no corrió ningún test") == 2, (cod, o, e)
     cod, o, e = c(*base, "-k", "nada_se_llama_asi")
     assert cod == 1 and "No corrió ningún test" in o, (cod, o, e)
-    igual("".join(en_pc(x, "find /tmp -name 'enjambre_parte*' -user dev") for x in "ab"), "", "quedó el complemento")
+    # Otra prueba puede tener el suyo un rato.
+    hasta(lambda: not any(en_pc(x, "find /tmp -name 'enjambre_parte*' -user dev") for x in "ab"), que="que no quede el complemento")
 
 
 def t_partir_tests_que_no_corren():
