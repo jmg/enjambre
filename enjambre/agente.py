@@ -295,14 +295,15 @@ def correr():
         while not estado["termina"]:
             linea = entrada.readline().split()
             try:
-                if len(linea) == 3 and linea[0] != b"0":
+                if len(linea) == 3:
                     n, cuando, vista = int(linea[0]), float(linea[1]), float(linea[2])
                     while len(enviado) > 1 and enviado[1][0] < n:
                         enviado.popleft()
-                    # Lo recibió después de mandado. Baja de a poco porque los relojes no andan parejos.
-                    desfase = max(desfase - 0.003, enviado[0][1] - cuando)
-                    estado["visto"] = vista + desfase
-                    contacto(carpeta, estado["visto"])
+                    if enviado[0][0] < n:       # lo recibió después de que salió; si no, es un latido que se cruzó
+                        # Baja de a poco porque los relojes no andan parejos.
+                        desfase = max(desfase - 0.0005, enviado[0][1] - cuando)
+                        estado["visto"] = vista + desfase
+                        contacto(carpeta, estado["visto"])
                 elif linea == [b"cortar"] or not linea and local:   # sin red en el medio, el final es que se fue
                     open(os.path.join(carpeta, "cortar"), "w").close()
             except OSError:

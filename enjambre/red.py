@@ -267,8 +267,10 @@ def _sesion(pc, tarea, e, salida, medida, cortar, volvio):
                     mostrando[0] = True         # si acá frenan la salida (less), no es un corte
                     salida(tipo.decode(), datos)
                     mostrando[0] = False
-                elif tipo == b"m" and medida:
-                    medida(json.loads(datos))
+                elif tipo == b"m":
+                    latir()                 # con la tarea callada, es lo único que llega
+                    if medida:
+                        medida(json.loads(datos))
                 elif tipo == b"f":
                     e["fin"] = json.loads(datos)
                     return
@@ -307,7 +309,7 @@ def _sesion(pc, tarea, e, salida, medida, cortar, volvio):
                 e["atrasada"] = tirada = True   # queda mucha salida por bajar, y ya no le importa a nadie
                 break
             if ahora >= proximo:
-                proximo = ahora + 3
+                proximo = ahora + 1
                 latir()
                 if pedido:
                     mandar(b"cortar\n")

@@ -384,7 +384,9 @@ class Agente(unittest.TestCase):
             c.mandar(viejo)
             time.sleep(0.1)
         self.assertTrue(vivo(pid))
-        hasta(lambda: c.mandar(viejo) or not vivo(pid), "que se corte", 10)
+        c.latir()
+        c.mandar(b"%d %f %f\n" % (n, cuando - 60, time.monotonic()))        # los dos se cruzaron
+        hasta(lambda: c.mandar(viejo) or not vivo(pid), "que se corte", 15)
         self.assertEqual(c.fin()["motivo"], "sin contacto")
 
     def test_se_durmio_la_pc(self):
@@ -438,12 +440,24 @@ class Agente(unittest.TestCase):
         maneja, *pids = self.leer("pid")
         c.cerrar()
         with mock.patch.multiple(agente, ACTIVOS=str(self.d / ".enjambre/activos"), TAREAS=str(self.d / ".enjambre/tareas")):
-            self.assertEqual([a["uid"] for a in agente.activos()], ["x-1"])
+            self.assertEqual([(a["uid"], a["usada"] > 0) for a in agente.activos()], [("x-1", True)])
             os.kill(int(maneja), signal.SIGKILL)
             hasta(lambda: not vivo(maneja), "morir")
             self.assertTrue(all(map(vivo, pids)))
             self.assertEqual(agente.activos(), [])
         self.assertFalse(any(map(vivo, pids)))
+
+    def test_tras_un_reinicio_no_toca_lo_ajeno(self):
+        """Los números de antes del reinicio pueden ser ahora de otra sesión de la misma persona."""
+        ajeno = subprocess.Popen(["sleep", "300"], start_new_session=True)
+        self.addCleanup(ajeno.wait)
+        self.addCleanup(ajeno.kill)
+        d = self.d / ".enjambre/tareas/x-1"
+        d.mkdir(parents=True)
+        for nombre in ("salida", "contacto", "quien", "hijo"):
+            (d / nombre).write_text("%d 1" % ajeno.pid if nombre in ("quien", "hijo") else "")
+        self.assertEqual(self.entrar(nueva=False).fin(), 3)
+        self.assertIsNone(ajeno.poll())
 
     def test_se_llena_el_disco_al_arrancar(self):
         """No importa en qué momento: no puede quedar corriendo sin que nadie la maneje."""
