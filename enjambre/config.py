@@ -103,10 +103,10 @@ def guardar(c):
 
 
 def pcs(todas=False):
-    lista = []
-    for seccion in _leer().sections():
+    lista, c = [], _leer()
+    for seccion in c.sections():
         if seccion.startswith("pc "):
-            s = _leer()[seccion]
+            s = c[seccion]
             try:
                 pc = PC(_nombre_valido(seccion[3:].strip()), _ssh_valido(s.get("ssh", "").strip()),
                         shlex.split(s.get("opciones_ssh", "")), s.getint("max_cpus", 0),
