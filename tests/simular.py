@@ -236,7 +236,7 @@ class CasoDatos(Caso):
 
     def aca(self, orden, limite=60):
         """La salida y los errores de algo corrido en la principal."""
-        o, e = self.lanzar("bash", "-c", orden).communicate(timeout=limite)
+        o, e = self.lanzar("bash", "-c", orden).communicate(timeout=con_carga(limite))
         return (o + e).decode("utf-8", "replace")
 
     def compartir(self, *opciones):
@@ -294,7 +294,7 @@ def t_no_toca_proyectos_de_la_otra():
 def t_salida_grande_intacta():
     c = Caso("grande", archivos={"x": "x"})
     p = c.abrir("correr", "--en", "sim-b", "python3 -c \"import sys;[sys.stdout.buffer.write(bytes([i%256])*65537) for i in range(400)]\"")
-    o, e = p.communicate(timeout=60)
+    o, e = p.communicate(timeout=con_carga(60))
     igual(p.returncode, 0, e)
     igual(hashlib.sha256(o).hexdigest(), hashlib.sha256(b"".join(bytes([i % 256]) * 65537 for i in range(400))).hexdigest())
 
@@ -350,7 +350,7 @@ def t_cola_no_satura():
                   "date +%s.%N; sleep 1.5; date +%s.%N") for _ in range(5)]
     tramos = []
     for p in ps:
-        o, e = p.communicate(timeout=60)
+        o, e = p.communicate(timeout=con_carga(60))
         igual(p.returncode, 0, e)
         tramos.append(tuple(float(x) for x in o.split()))
     maximo = max(sum(a <= x < b for a, b in tramos) for x, _ in tramos)
@@ -373,7 +373,7 @@ def t_cancelar_mata_todo():
     hasta(lambda: len(en_pc("b", "pgrep -f 'sleep 432[123]'").split()) >= 3, que="arrancar")
     time.sleep(2.5)
     p.send_signal(signal.SIGINT)
-    p.communicate(timeout=20)
+    p.communicate(timeout=con_carga(20))
     igual(p.returncode, 130)
     hasta(lambda: not en_pc("b", "pgrep -x sleep -a | grep 432"), 10, "que mueran todos: " + en_pc("b", "ps ax"))
 
@@ -432,23 +432,27 @@ def t_puerto_y_vivo():
     c.escribir("index.html", "version-2")
     hasta(lambda: leer() == "version-2", que="ver el cambio")
     p.send_signal(signal.SIGINT)
-    p.communicate(timeout=20)
+    p.communicate(timeout=con_carga(20))
 
 
 def t_wifi_se_va_la_senal():
     red = Wifi("a")
     c = Caso("senal", pcs="a", archivos={"x": "x"}, redes={"a": red})
-    p = c.abrir("correr", "--cpus", "1", "echo x >> ~/veces-senal; for i in $(seq 130); do echo L$i; sleep 0.2; done")
+    p = c.abrir("correr", "--cpus", "1", "echo x >> ~/veces-senal; for i in $(seq 130); do echo L$i; sleep 0.2; done; "
+                "until [ -e ~/sigue-senal ]; do sleep 0.2; done")
+    volvio = lambda: (c.dir / "datos/registros/1.log").read_text().count("volvió la conexión")     # noqa: E731
     hasta(lambda: en_pc("a", "cat ~/veces-senal"), que="arrancar")
     time.sleep(1)
     red.mudo = True
     time.sleep(15)
     red.volver()
-    time.sleep(3)
+    hasta(lambda: volvio() == 1, que="que vuelva")
     red.cortar()
     time.sleep(3)
     red.volver()
-    o, e = p.communicate(timeout=60)
+    hasta(lambda: volvio() == 2, que="que vuelva otra vez")
+    en_pc("a", "touch ~/sigue-senal")
+    o, e = p.communicate(timeout=con_carga(60))
     o, e = o.decode(), e.decode()
     igual((p.returncode, o.split()), (0, ["L%d" % i for i in range(1, 131)]), e)
     igual(en_pc("a", "cat ~/veces-senal"), "x")
@@ -465,7 +469,7 @@ def t_wifi_copia_cortada():
     red.cortar()
     time.sleep(3)
     red.volver()
-    o, e = p.communicate(timeout=60)
+    o, e = p.communicate(timeout=con_carga(60))
     igual((p.returncode, o.decode().split()[:1]), (0, [hashlib.sha256(datos).hexdigest()]), e.decode())
     assert red.pasados < 52e6, "copió de nuevo desde cero: %d" % red.pasados
 
@@ -477,7 +481,7 @@ def t_wifi_nunca_corre_en_dos():
     p = c.abrir("correr", "--cpus", "1", "for i in $(seq 80); do date +%s.%N >> ~/doble; sleep 0.1; done; hostname")
     hasta(lambda: en_pc("a", "cat ~/doble"), que="arrancar en a")
     red.mudo = True
-    o, e = p.communicate(timeout=70)
+    o, e = p.communicate(timeout=con_carga(70))
     igual((p.returncode, o.decode().strip()), (0, "sim-b"), e.decode())
     ultimo, primero = float(en_pc("a", "tail -1 ~/doble")), float(en_pc("b", "head -1 ~/doble"))
     assert ultimo < primero, "corrió en las dos a la vez: %.1f s" % (ultimo - primero)
@@ -503,7 +507,7 @@ def t_wifi_puerto_vuelve():
     red.mudo = True
     time.sleep(1)
     p.send_signal(signal.SIGINT)
-    p.communicate(timeout=30)
+    p.communicate(timeout=con_carga(30))
     igual(p.returncode, 130)
     red.volver()
 
@@ -513,7 +517,7 @@ def t_pantalla_lenta_no_es_corte():
     p = c.abrir("correr", "--cpus", "1", "seq 1 900000")
     primero = os.read(p.stdout.fileno(), 1000)     # sin búfer: communicate() no lo vería
     time.sleep(15)
-    o, e = p.communicate(timeout=60)
+    o, e = p.communicate(timeout=con_carga(60))
     igual(hashlib.sha256(primero + o).hexdigest(),
           hashlib.sha256("".join("%d\n" % i for i in range(1, 900001)).encode()).hexdigest(), e.decode())
     assert "se cortó" not in e.decode(), e
@@ -587,7 +591,7 @@ def t_raro_cancelar_copiando():
     hasta(lambda: red.pasados > 1e6, que="copiar")
     t = time.time()
     p.send_signal(signal.SIGINT)
-    p.communicate(timeout=60)
+    p.communicate(timeout=con_carga(60))
     igual(p.returncode, 130)
     assert time.time() - t < con_carga(6), "tardó %.0f s en cancelar" % (time.time() - t)
 
@@ -609,7 +613,7 @@ def t_raro_vivo_no_borra_lo_de_alla():
     time.sleep(2)
     igual(en_pc("b", listar).split(), quedo)
     p.send_signal(signal.SIGINT)
-    p.communicate(timeout=20)
+    p.communicate(timeout=con_carga(20))
 
 
 def t_raro_vivo_mientras_instala():
@@ -618,7 +622,7 @@ def t_raro_vivo_mientras_instala():
     p = c.abrir("correr", "--cpus", "1", "--en", "sim-b", "--vivo", "until grep 2 a.txt; do sleep 0.2; done; echo LLEGO")
     hasta(lambda: en_pc("b", "ls ~/instala-vivo3"), que="instalar")
     c.escribir("a.txt", "2")
-    o, e = p.communicate(timeout=60)
+    o, e = p.communicate(timeout=con_carga(60))
     igual((p.returncode, o.decode().split()), (0, ["2", "LLEGO"]), e.decode())
 
 
@@ -631,7 +635,7 @@ def t_raro_cancelar_con_mucha_salida():
     hasta(lambda: red.pasados > 5e6, que="arrancar")
     t = time.time()
     p.send_signal(signal.SIGINT)
-    igual((p.wait(60), time.time() - t < 25), (130, True), p.stderr.read().decode())
+    igual((p.wait(con_carga(60)), time.time() - t < 25), (130, True), p.stderr.read().decode())
     igual(en_pc("d", "ls ~/.enjambre/activos ~/.enjambre/tareas | grep -v :"), "", "quedó algo allá")
 
 
@@ -704,7 +708,7 @@ def t_raro_cancelar_sin_senal_y_repetir():
     red.cortar()
     time.sleep(1)
     p.send_signal(signal.SIGINT)
-    p.communicate(timeout=30)
+    p.communicate(timeout=con_carga(30))
     igual(p.returncode, 130)
     red.volver()
     cod, o, e = c("correr", "--cpus", "1", "date +%s.%N; sleep 2")
@@ -718,7 +722,7 @@ def t_raro_veinte_a_la_vez():
     ps = [c.abrir("cola", "-t") for _ in range(20)] + \
          [c.abrir("correr", "--cpus", "1", "--memoria", "50M", "echo n%d" % i) for i in range(12)]
     for i, p in enumerate(ps):
-        o, e = p.communicate(timeout=90)
+        o, e = p.communicate(timeout=con_carga(90))
         assert p.returncode == 0 and b"Traceback" not in e, (i, o, e)
         if i >= 20:
             igual(o.decode(), "n%d\n" % (i - 20))
@@ -736,7 +740,7 @@ def t_raro_muchas_conexiones_a_la_vez():
     c = Caso("rechazo", pcs="d", archivos={"x": "x"})
     envs = [{**c.env, "ENJAMBRE_DATOS": str(c.dir / ("datos%d" % i))} for i in range(25)]     # cada uno mide por su lado
     ps = [subprocess.Popen([str(RAIZ / "bin/enjambre"), "estado"], cwd=c.p, env=x, stdout=subprocess.PIPE, text=True) for x in envs]
-    malas = [o for o in (p.communicate(timeout=90)[0] for p in ps) if "no contesta" in o]
+    malas = [o for o in (p.communicate(timeout=con_carga(90))[0] for p in ps) if "no contesta" in o]
     assert not malas, "%d de 25: %s" % (len(malas), malas[0])
 
 
@@ -817,7 +821,7 @@ def t_raro_matan_al_que_la_maneja():
     hasta(lambda: en_pc("a", "pgrep -f matado-sleep"), que="arrancar en a")
     time.sleep(1)
     en_pc("a", "kill -9 $(ps -o ppid= -p $(pgrep -f matado-sleep | head -1))")
-    o, e = p.communicate(timeout=60)
+    o, e = p.communicate(timeout=con_carga(60))
     igual((p.returncode, o.decode().split()), (0, ["sim-a", "sim-b"]), e.decode())
     igual(en_pc("a", "pgrep -f matado-sleep"), "", "quedó corriendo suelta en la primera")
 
@@ -848,7 +852,7 @@ def t_raro_una_sola_pc_vuelve_tarde():
     red.mudo = True
     time.sleep(22)
     red.volver()
-    o, e = p.communicate(timeout=90)
+    o, e = p.communicate(timeout=con_carga(90))
     igual((p.returncode, o.decode().split()), (0, ["intento-1", "intento-2", "FIN"]), e.decode())
 
 
@@ -858,7 +862,7 @@ def t_raro_grupo_cerrado():
     p = c.abrir("partir", "--cpus", "1", "--memoria", "50M", "--partes", "8", "--todo", "echo {parte}; exec -a grupo-head sleep 40")
     p.stdout.readline()
     p.stdout.close()
-    p.wait(25)
+    p.wait(con_carga(25))
     hasta(lambda: not en_pc("a", "pgrep -f grupo-head") and not en_pc("b", "pgrep -f grupo-head"), 15, "que se corten todas")
 
 
@@ -929,7 +933,7 @@ def t_seguro_no_se_ve_con_ps():
     p = c.abrir("correr", "--cpus", "1", "CLAVE=DEL-COMANDO; [ $TOKEN = DE-ANTES ] && touch ya; sleep 4; echo $CLAVE")
     hasta(lambda: en_pc("c", "find ~/enjambre-copias -name ya"), 30, "que arranque")
     ps = en_pc("c", "ps axww -o args || cat /proc/[0-9]*/cmdline | tr '\\0' ' '")
-    o, e = p.communicate(timeout=60)
+    o, e = p.communicate(timeout=con_carga(60))
     igual((p.returncode, o), (0, b"DEL-COMANDO\n"), e)
     assert "sleep 4" in ps and "DE-ANTES" not in ps and "DEL-COMANDO" not in ps, ps
 
@@ -1444,7 +1448,7 @@ def t_datos_ida_y_vuelta():
     igual(c.aca("cat ~/datos/saludo; echo chau > ~/datos/vuelta"), "hola\n")
     igual(en_pc("a", "cat %s/vuelta" % c.disco), "chau")
     for p in [c.abrir("datos") for _ in range(3)]:          # montarla de nuevo no cambia nada
-        o, e = p.communicate(timeout=100)
+        o, e = p.communicate(timeout=con_carga(100))
         igual(p.returncode, 0, e)
     igual(c.aca("grep -c %s /proc/self/mounts" % c.abajo), "1\n")
     cod, o, e = c("datos", "soltar")
@@ -1506,7 +1510,7 @@ def t_datos_cierran_la_terminal():
         pid = p.stdout.readline().decode().strip()
         hasta((c.dir / "conecta").exists, que="empezar a montar")
         c.aca("kill -%s %s" % (corte, pid))
-        p.communicate(timeout=60)
+        p.communicate(timeout=con_carga(60))
         igual(c.abajo.stat().st_mode & 0o777, 0o500, corte)
         no_se_puede_escribir(c)
         (c.dir / "conecta").unlink()
@@ -1525,7 +1529,7 @@ def t_datos_corte_corto():
     red.mudo = True
     time.sleep(20)                      # más que los 15 s con los que cortan las demás conexiones
     red.volver()
-    o, e = p.communicate(timeout=100)
+    o, e = p.communicate(timeout=con_carga(100))
     assert p.returncode == 0 and o.endswith(b"ENTERO\n"), (p.returncode, o[-200:], e)
     igual(en_pc("a", "cat %s/registro" % c.disco).split(), [str(i) for i in range(200)])
 
@@ -1539,7 +1543,7 @@ def t_datos_corte_largo():
     red.mudo = True
     cod, o, e = sin_traza(c, "datos", limite=60)
     assert cod == 2 and "sim-a no contesta" in e, (cod, o, e)
-    o, e = p.communicate(timeout=90)                        # recibe un error: no queda colgado
+    o, e = p.communicate(timeout=con_carga(90))                        # recibe un error: no queda colgado
     assert p.returncode == 1 and b"OSError" in e, (p.returncode, o[-200:], e)
     red.volver()
     confirmadas = [x for x in o.decode().split()]
@@ -1572,14 +1576,14 @@ def t_datos_soltar():
     assert cod == 2 and re.search(r"en uso: (bash|sleep) \(\d", e), (cod, o, e)
     igual(c.aca("cat ~/datos/saludo"), "hola\n")
     c.aca("pkill -f 'sleep 8765'")
-    p.communicate(timeout=20)
+    p.communicate(timeout=con_carga(20))
     p = c.lanzar("bash", "-c", "while cat ~/datos/saludo; do sleep .1; done")
     p.stdout.readline()
     red.mudo = True
     time.sleep(1)
     cod, o, e = sin_traza(c, "datos", "soltar", limite=60)
     assert cod == 0 and "No contestaba" in o, (cod, o, e)
-    p.communicate(timeout=20)                               # el que estaba trabado, terminó
+    p.communicate(timeout=con_carga(20))                               # el que estaba trabado, terminó
     igual((c.aca("grep -c %s /proc/self/mounts" % c.abajo), os.listdir(c.abajo)), ("0\n", []))
     red.volver()
     igual(c("datos")[0], 0)
@@ -1608,7 +1612,7 @@ def t_datos_disco_sin_montar():
     cod, o, e = sin_traza(c, "datos")                       # ya estaba montada: tampoco sirve
     assert cod == 2 and "¿Está montado el disco" in e and "en uso: sleep" in e, (cod, o, e)
     c.aca("pkill -f 'sleep 8766'")
-    p.communicate(timeout=20)
+    p.communicate(timeout=con_carga(20))
     cod, o, e = sin_traza(c, "datos")
     assert cod == 2 and "¿Está montado el disco" in e and "Soltada" in e, (cod, o, e)
     no_se_puede_escribir(c)
@@ -1644,8 +1648,8 @@ def t_datos_tarea():
     p = c.abrir("correr", *tarea)
     hasta(lambda: "aca no la tiene montada" in "".join(x.read_text() for x in c.dir.glob("datos/registros/*")), que="decir por qué espera")
     en_pc("h", "touch ~/libre")
-    igual((p.communicate(timeout=60)[0].decode(), p.returncode), (alla, 0))
-    ocupa.communicate(timeout=30)
+    igual((p.communicate(timeout=con_carga(60))[0].decode(), p.returncode), (alla, 0))
+    ocupa.communicate(timeout=con_carga(30))
 
 
 def t_datos_se_corta_en_el_medio():
@@ -1661,7 +1665,7 @@ def t_datos_se_corta_en_el_medio():
         c("pc", "activar", "sim-a")
         c.matar(que)
         (c.dir / ("sigue%d" % i)).touch()
-        o, e = p.communicate(timeout=100)
+        o, e = p.communicate(timeout=con_carga(100))
         o, e = o.decode(), e.decode()
         assert p.returncode == 0 and "FIN-aca" in o and o.endswith("hola\nFIN-sim-a\n") and "se cortó" in e, (que, p.returncode, o, e)
         igual(c("datos")[0], 0)
@@ -1676,7 +1680,7 @@ def t_datos_proyecto_adentro():
     hasta(lambda: en_pc("a", "ls %s/ya" % c.disco), que="arrancar")
     c.matar("sshfs")
     (c.dir / "sigue").touch()
-    o, e = p.communicate(timeout=100)
+    o, e = p.communicate(timeout=con_carga(100))
     assert p.returncode and "se cortó" in e.decode(), (p.returncode, o, e)
 
 
@@ -1691,7 +1695,7 @@ def t_datos_se_pierde_la_del_disco():
     red.mudo = True
     hasta(lambda: "aca: ~/datos no contesta" in (c.dir / "datos/registros/1.log").read_text(), que="probar acá")
     red.volver()
-    o, e = p.communicate(timeout=100)
+    o, e = p.communicate(timeout=con_carga(100))
     igual((p.returncode, o.decode()), (0, "sim-a\nhola\n"), e.decode())
 
 
@@ -1702,7 +1706,7 @@ def t_datos_escribir_una_vez():
     p = c.abrir("correr", "--cpus", "1", "--memoria", "50M", "--datos-escribir", "echo $ENJAMBRE_PC >> $DATOS/veces; sleep 60")
     hasta(lambda: en_pc("a", "cat %s/veces" % c.disco), que="arrancar")
     red.mudo = True
-    o, e = p.communicate(timeout=90)
+    o, e = p.communicate(timeout=con_carga(90))
     igual(p.returncode, 75, e.decode())
     red.volver()
     time.sleep(3)
@@ -1739,7 +1743,7 @@ def t_partir_vivo_como_aca():
     hasta(lambda: sorted(en_pc("b", ver).split()) == sorted(espero), que="que quede como acá: " + en_pc("b", ver) + registro.read_text())
     igual(en_pc("b", "cd '%s' && cat datos/base.db target/app" % donde), "alla\nalla")
     p.send_signal(signal.SIGINT)
-    p.communicate(timeout=20)
+    p.communicate(timeout=con_carga(20))
 
 
 def t_partir_pytest_los_mismos_tests():
@@ -1933,11 +1937,12 @@ def t_raro_corte_de_luz():
     """Con una sola PC: la tarea terminó, pero la PC se apagó antes de guardar lo último que escribió."""
     red = Wifi("b")
     c = Caso("luz", pcs="b", redes={"b": red})
-    p = c.abrir("correr", "--sin-copiar", "--cpus", "1", "echo v >> ~/veces-luz; echo EMPIEZA; sleep 4; seq 1 2000")
+    p = c.abrir("correr", "--sin-copiar", "--cpus", "1", "echo v >> ~/veces-luz; echo EMPIEZA; until [ -e ~/sigue-luz ]; do sleep 0.1; done; seq 1 2000")
     hasta(lambda: en_pc("b", "cat ~/veces-luz"), que="arrancar")
     time.sleep(1)
     red.cortar()
     donde = en_pc("b", "dirname $(grep -l veces-luz ~/.enjambre/tareas/*/orden)")
+    en_pc("b", "touch ~/sigue-luz")
     hasta(lambda: en_pc("b", "ls %s/fin*" % donde), 30, "que termine sola")
     en_pc("b", "cd %s && truncate -s 0 salida quien" % donde)
     vuelve = time.time()
@@ -1970,7 +1975,7 @@ def t_zz_pc_apagada_y_congelada():
     p = c.abrir("correr", "--cpus", "1", orden)
     hasta(lambda: en_pc("c", "pgrep -x sleep"), que="arrancar en c")
     sh("docker", "pause", MARCA + "-c")
-    o, e = p.communicate(timeout=60)
+    o, e = p.communicate(timeout=con_carga(60))
     o, e = o.decode(), e.decode()
     assert p.returncode == 0 and "TERMINO-sim-d" in o and "TERMINO-sim-c" not in o and "se perdió sim-c" in e, (o, e)
     sh("docker", "unpause", MARCA + "-c")
@@ -1979,7 +1984,7 @@ def t_zz_pc_apagada_y_congelada():
     p = c2.abrir("partir", "--cpus", "1", "--memoria", "100M", "--partes", "6", "--todo", "sleep 3; echo HECHA-{parte}-$(hostname)")
     hasta(lambda: en_pc("c", "pgrep -x sleep"), que="arrancar en c")
     sh("docker", "kill", MARCA + "-c")
-    o, e = p.communicate(timeout=60)
+    o, e = p.communicate(timeout=con_carga(60))
     o = o.decode()
     igual(p.returncode, 0, o)
     igual(sorted(re.findall(r"HECHA-(\d)-", o)), list("123456"), o)
