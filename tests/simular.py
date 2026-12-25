@@ -258,6 +258,17 @@ def llena_el_disco(caso):
     return con_turno
 
 
+def libre():
+    """Un puerto que no usa nadie, fuera de los que Linux reparte a las conexiones."""
+    while True:
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", random.randrange(10000, 32000)))
+                return s.getsockname()[1]
+            except OSError:
+                pass
+
+
 def igual(a, b, extra=""):
     assert a == b, "esperaba %r y salió %r %s" % (b, a, extra)
 
@@ -423,10 +434,11 @@ def t_limite_y_ruta_mala():
 
 def t_puerto_y_vivo():
     c = Caso("vivo", archivos={"index.html": "version-1"})
-    puerto = 20000 + os.getpid() % 20000
+    puerto = libre()
     p = c.abrir("correr", "--cpus", "1", "--en", "sim-b", "--puerto", "%d:3000" % puerto, "--vivo", "python3 -m http.server 3000 --bind 127.0.0.1")
 
     def leer():
+        assert p.poll() is None, p.communicate()
         try:
             return urllib.request.urlopen("http://127.0.0.1:%d/" % puerto, timeout=2).read().decode()
         except OSError:
@@ -508,7 +520,7 @@ def t_wifi_nunca_corre_en_dos():
 def t_wifi_puerto_vuelve():
     red = Wifi("b")
     c = Caso("tunel", pcs="b", archivos={"index.html": "hola"}, redes={"b": red})
-    puerto = 41000 + os.getpid() % 9000
+    puerto = libre()
     p = c.abrir("correr", "--cpus", "1", "--puerto", "%d:3100" % puerto, "python3 -m http.server 3100 --bind 127.0.0.1")
 
     def leer():
@@ -803,7 +815,7 @@ def t_raro_pedidos_mal_hechos():
 
 def t_raro_ssh_config_ajena():
     """Lo que alguien puede tener en ~/.ssh/config no tiene que romper nada."""
-    puerto = 30000 + os.getpid() % 9000
+    puerto = libre()
     c = Caso("sshraro", pcs="a", archivos={"x": "x"}, ssh_extra=(
         "Host sim-*\n ControlMaster auto\n ControlPath %s/mux-%%C\n ControlPersist 60\n RequestTTY force\n"
         " RemoteCommand bash\n LocalForward %d localhost:22\n" % (TMP, puerto)))
@@ -1875,7 +1887,7 @@ def t_cola_se_pierde_y_la_otra_esta_apagada():
 def t_cola_matan_al_que_abrio_el_puerto():
     """El túnel no puede quedar vivo con el puerto ocupado."""
     c = Caso("matatunel", pcs="b", archivos={"x": "x"}, tolerancia=12)
-    puerto = 10000 + os.getpid() % 9000
+    puerto = libre()
     opciones = ("--cpus", "1", "--memoria", "50M", "--puerto", "%d:3200" % puerto)
     p = c.abrir("correr", *opciones, "sleep 99")
 
@@ -2035,7 +2047,7 @@ def t_raro_disco_lleno_antes_de_arrancar():
 
 def t_raro_vuelve_muy_lenta():
     """Falló una vez y ahora tarda 3 s en contestar: no se la puede dar por apagada para siempre."""
-    for nombre, andan in (("vuelve", ""), ("vuelve2", "b")):
+    for nombre, andan in (("tarda", ""), ("tarda2", "b")):
         redes = {pc: Wifi(pc) for pc in "bd"}
         for pc in set(redes) - set(andan):
             redes[pc].cortar()
