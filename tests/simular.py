@@ -2,7 +2,7 @@
 """Prueba de punta a punta con 8 PCs simuladas (contenedores con SSH de verdad),
 conectadas por un Wi-Fi simulado: demoras, señal que se va y conexiones que se cortan.
 
-Usa la red común de Docker, sin crear ninguna. Uso: python3 tests/simular.py [filtro]
+Usa la red común de Docker, sin crear ninguna. Uso: python3 tests/simular.py [filtro...]
 """
 import asyncio
 import fcntl
@@ -328,8 +328,9 @@ def t_pytest_con_dependencias():
     for i in range(4):
         archivos["tests/test_%d.py" % i] = "def test_x():\n    open('hecho-%d','w').write('ok')\n" % i
     c = Caso("pytest", archivos=archivos)
-    cod, o, e = c("tests", "--cpus", "1", "--partes", "2", "--traer", "hecho-*")
+    cod, o, e = c("tests", "--cpus", "1", "--partes", "4", "--traer", "hecho-*")
     igual(cod, 0, o + e)
+    # Dos por PC, en la misma copia: cada parte trae solo lo que hizo ella.
     hechos = sorted(x.name for x in c.p.glob("enjambre-resultados/*/parte-*/hecho-*"))
     igual(hechos, ["hecho-%d" % i for i in range(4)], o)
     cod, o, e = c("correr", "--cpus", "1", "--en", "sim-a", "pytest -q tests/test_0.py")
@@ -606,14 +607,15 @@ def t_raro_vivo_no_borra_lo_de_alla():
     time.sleep(1.5)
     c.escribir("a.txt", "22")
     c.escribir(".env", "CLAVE=otra")
+    c.escribir("Cargo.toml", "")        # cambia qué se saltea: la copia no se hace de cero con la tarea adentro
     (c.p / "viejo/b.txt").rename(c.p / "c.txt")
     (c.p / "viejo").rmdir()
     hasta(lambda: en_pc("b", "cat '%s/a.txt'" % donde) == "22", que="copiar el cambio")
-    quedo = [".", "./a.txt", "./base.db", "./c.txt"]
+    quedo = [".", "./a.txt", "./base.db", "./c.txt", "./Cargo.toml"]
     listar = "cd '%s' && find . -type f -o -type d | sort | tr '\\n' ' '" % donde
-    hasta(lambda: en_pc("b", listar).split() == quedo, que="borrar allá lo borrado acá: " + en_pc("b", listar))
+    hasta(lambda: sorted(en_pc("b", listar).split()) == sorted(quedo), que="borrar allá lo borrado acá: " + en_pc("b", listar))
     time.sleep(2)
-    igual(en_pc("b", listar).split(), quedo)
+    igual(sorted(en_pc("b", listar).split()), sorted(quedo))
     p.send_signal(signal.SIGINT)
     p.communicate(timeout=con_carga(20))
 
@@ -1806,6 +1808,19 @@ def t_partir_ordenes():
     igual(en_pc("a", donde), "", "quedó la copia en la PC en pausa")
 
 
+def t_cola_en_pausa_la_unica_que_puede():
+    c = Caso("unica", archivos={"x": "x"})
+    cfg = c.dir / "cfg/config.ini"
+    a, b = cfg.read_text().split("[pc sim-b]")
+    cfg.write_text(a + "[pc sim-b]" + b.replace("100M", "9000G"))
+    c("pc", "pausar", "sim-a")
+    p = c.abrir("correr", "--cpus", "1", "--memoria", "50M", "echo EN-$ENJAMBRE_PC")
+    hasta(lambda: "en pausa" in "".join(x.read_text() for x in c.dir.glob("datos/registros/*")), que="decir por qué espera")
+    c("pc", "activar", "sim-a")
+    o, e = p.communicate(timeout=con_carga(60))
+    igual((p.returncode, o.decode()), (0, "EN-sim-a\n"), e.decode())
+
+
 def t_cola_se_pierde_una_hermana():
     """La parte que vuelve a empezar no copia encima de la carpeta donde otra del grupo sigue corriendo."""
     c = Caso("hermana", pcs="a", archivos={"x": "x"}, tolerancia=10)
@@ -1869,6 +1884,7 @@ def t_copia_entorno_de_python():
         igual((cod, "1 passed" in o, "instalando" in e), (0, True, instala), o + e)
 
 
+@llena_el_disco
 def t_copia_disco_lleno_instalando():
     c = Caso("prepllena", pcs="de", archivos={"x": "x", ".enjambre.ini": "[proyecto]\npreparar = head -c 60000000 /dev/zero > pesado\n"},
              ajustes={"e": "preferencia = 50\n"})
@@ -2018,8 +2034,8 @@ def t_zz_pc_apagada_y_congelada():
 
 
 def principal():
-    filtro = sys.argv[1] if len(sys.argv) > 1 else ""
-    casos = [(n, f) for n, f in sorted(globals().items()) if n.startswith("t_") and filtro in n]
+    filtros = sys.argv[1:] or [""]
+    casos = [(n, f) for n, f in sorted(globals().items()) if n.startswith("t_") and any(x in n for x in filtros)]
     inicio, malos = time.time(), []
     try:
         empaquetar_llama()

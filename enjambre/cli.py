@@ -124,7 +124,7 @@ def avisar_claves(proy):
     faltan = copia.claves_sin_copiar(proy)
     if faltan and any(not p.local for p in config.pcs()):
         avisar("no copio %s (claves). Si hace falta: incluir = .env en %s"
-               % (", ".join(faltan), config.ARCHIVO_PROYECTO))
+               % (", ".join(faltan[:4]) + (" y %d más" % (len(faltan) - 4) if faltan[4:] else ""), config.ARCHIVO_PROYECTO))
 
 
 def salida_directa(canal, datos):
@@ -255,6 +255,10 @@ def c_tests(a):
     n = len(comandos)
     if nombre == "pytest" and n > 1:
         op["inicio"] = partir.CON_PYTEST
+    if nombre == "pytest":
+        con = [rel for rel, comando, _ in copia.preparacion(proy) if "/bin/pip install" in comando or rel == "preparar"]
+        if con and not {".", "preparar", proy.subcarpeta} & set(con):
+            avisar("las dependencias de Python están en %s. Si falta pytest, corré enjambre tests desde ahí" % ", ".join(con))
     print("Tests con %s: %s" % (nombre, "%d partes" % n if n > 1 else "una sola parte"), flush=True)
     return _grupo(a, proy, [("%d/%d" % (i, n), c) for i, c in enumerate(comandos, 1)], rec, op,
                   separar=time.strftime("%Y%m%d-%H%M%S"), tests=nombre)
@@ -488,9 +492,8 @@ def c_pc(a):
         if pc.datos_id:
             print("Tenía la carpeta compartida. Si sigue en ~/datos: enjambre datos soltar")
     elif a.accion in ("pausar", "activar"):
-        c = config._leer()
-        c["pc " + config.buscar_pc(a.nombre).nombre]["activa"] = "yes" if a.accion == "activar" else "no"
-        config.guardar(c)
+        with config.cambiando() as c:
+            c["pc " + config.buscar_pc(a.nombre).nombre]["activa"] = "yes" if a.accion == "activar" else "no"
         print("%s: %s." % (a.nombre, "activa" if a.accion == "activar" else "en pausa, no recibe tareas nuevas"))
     else:
         return probar(config.buscar_pc(a.nombre))
@@ -526,9 +529,13 @@ def probar(pc):
     print("✓ Contesta: %s, %d hilos, %.0f GB de memoria, Python %s" % (m["host"], m["cpus"], m["memoria"] / 1024, m["python"]))
     print("%s GPU: %s" % ("✓" if m["gpus"] else "-", ", ".join(g["nombre"] for g in m["gpus"]) or "ninguna NVIDIA"))
     salida = []
-    red.correr(pc, {"uid": "prueba%x" % time.time_ns(), "dir": "", "login": not pc.local, "antes": pc.antes,
-                    "limite": 20, "cpus": 0, "cmd": "for p in %s; do command -v $p >/dev/null && echo $p; done; true"
-                    % " ".join(COMUNES)}, lambda c, d: salida.append(d))
+    try:
+        red.correr(pc, {"uid": "prueba%x" % time.time_ns(), "dir": "", "login": not pc.local, "antes": pc.antes,
+                        "limite": 20, "cpus": 0, "cmd": "for p in %s; do command -v $p >/dev/null && echo $p; done; true"
+                        % " ".join(COMUNES)}, lambda c, d: salida.append(d))
+    except red.Perdida as e:
+        print("✗ No pude correr nada ahí: %s" % e)
+        return 1
     hay = [x for x in b"".join(salida).decode("utf-8", "replace").split() if x in COMUNES]
     falta_rsync = not pc.local and "rsync" not in hay
     print("%s Programas: %s" % ("✗" if falta_rsync else "✓", ", ".join(hay) or "ninguno de los comunes"))
@@ -536,7 +543,11 @@ def probar(pc):
         print("  Falta rsync, sin eso no se puede copiar: sudo apt install rsync")
     if not pc.local:
         inicio = time.monotonic()
-        habla = subprocess.run(red.ssh(pc) + [pc.ssh, "true"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=20).stdout
+        try:
+            habla = subprocess.run(red.ssh(pc) + [pc.ssh, "true"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=20).stdout
+        except subprocess.TimeoutExpired:
+            print("✗ Dejó de contestar")
+            return 1
         if habla:
             print("✗ Imprime algo al entrar por SSH, y así no se puede copiar: suele ser un echo en su ~/.bashrc")
         vacio = time.monotonic() - inicio
@@ -559,8 +570,9 @@ def c_limpiar(a):
     with base.abrir(True) as con:
         base.limpiar_muertas(con)
         ids = [f["id"] for f in con.execute(
-            "SELECT id FROM tareas WHERE termino < ? AND estado NOT IN (%s)" % ",".join("?" * len(base.VIVAS)),
-            (limite, *base.VIVAS))]
+            "SELECT id FROM tareas WHERE termino < ? AND estado NOT IN (%s) AND (grupo IS NULL OR grupo NOT IN "
+            "(SELECT grupo FROM tareas WHERE grupo IS NOT NULL AND estado IN (%s)))" % ((",".join("?" * len(base.VIVAS)),) * 2),
+            (limite, *base.VIVAS, *base.VIVAS))]
         con.executemany("DELETE FROM tareas WHERE id=?", [(i,) for i in ids])
     for i in ids:
         base.registro(i).unlink(missing_ok=True)

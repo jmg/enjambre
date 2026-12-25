@@ -138,7 +138,7 @@ def pedido(f):
     return {"uid": f["uid"], "grupo": f["grupo"], "cpus": f["cpus"], "memoria": f["memoria"],
             "gpu": bool(f["gpu"]), "gpu_memoria": o.get("gpu_memoria", 0), "en": o.get("en"),
             "excluir": o.get("excluir", []), "una_por_pc": o.get("una_por_pc"), "raiz": f["raiz"],
-            "datos": o.get("datos"),
+            "datos": o.get("datos"), "sin_fin": o.get("sin_fin"),
             "creada": f["creada"], "usada": f["usada"]}
 
 

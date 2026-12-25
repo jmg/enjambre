@@ -218,12 +218,17 @@ class Salida:
             if self.motivo and tipo != b"f":
                 return
             resto = memoryview(tipo + struct.pack(">I", len(datos)) + datos)
-            self.escrito += len(resto)
+            largo = len(resto)
+            self.escrito += largo
             while resto:                    # con poco disco puede escribir solo un pedazo
                 try:
                     resto = resto[self.archivo.write(resto):]
                 except OSError as e:
-                    if e.errno not in LLENO or not os.path.exists(self.reserva):
+                    if e.errno not in LLENO:
+                        raise
+                    if not os.path.exists(self.reserva):    # otro se quedó con ese lugar
+                        self.archivo.truncate(self.escrito - largo)     # con un pedazo no se entendería lo que sigue
+                        self.escrito -= largo
                         raise
                     os.unlink(self.reserva)     # con esto entran esta trama y el fin
                     self.motivo = "se llenó el disco de esa PC"
@@ -395,7 +400,7 @@ def soltar(tarea, carpeta):
         open(marca_fin(carpeta, os.path.getsize(os.path.join(carpeta, "salida"))), "w").close()
     except BaseException as e:
         rematar(carpeta)
-        if isinstance(e, OSError) and e.errno in LLENO:
+        if isinstance(e, OSError) and e.errno in LLENO and not tarea.get("lanzada"):     # si ya corrió, no es «no arrancó»
             open(os.path.join(carpeta, "lleno"), "w").close()
     finally:
         os._exit(0)
@@ -513,6 +518,7 @@ def manejar(tarea, donde):
         except OSError as e:
             terminar(127, "no arrancó: %s" % e)
             return
+        tarea["lanzada"] = True
         lectores = [threading.Thread(target=pasar, args=a, daemon=True)
                     for a in ((p.stdout, b"o"), (p.stderr, b"e"))]
         for hilo in lectores:

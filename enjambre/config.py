@@ -1,10 +1,12 @@
 """Qué PCs hay y qué necesita cada proyecto."""
 import configparser
+import fcntl
 import hashlib
 import os
 import re
 import shlex
 import socket
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -96,6 +98,17 @@ def _leer():
     return c
 
 
+@contextmanager
+def cambiando():
+    """Para cambiar config.ini: de a uno, así no se pierde lo que cambió otra orden al mismo tiempo."""
+    DIR_CONFIG.mkdir(parents=True, exist_ok=True)
+    with open(DIR_CONFIG / ".candado", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        c = _leer()
+        yield c
+        guardar(c)
+
+
 def guardar(c):
     DIR_CONFIG.mkdir(parents=True, exist_ok=True)
     os.chmod(DIR_CONFIG, 0o700)     # quien escriba acá corre comandos en todas las PCs
@@ -169,12 +182,11 @@ def disco():
 def poner_datos(nombre, ruta, marca, solo_leer):
     if not re.fullmatch("[0-9a-f]{32}", marca):     # la contesta la otra PC
         raise Error("La marca que hay en %s de %s no la puso enjambre. Borrá su archivo .enjambre-datos y repetí." % (ruta, nombre))
-    c = _leer()
-    for seccion in c.sections():
-        for x in ("datos", "datos_id", "datos_solo_leer"):
-            c.remove_option(seccion, x)
-    c["pc " + nombre].update(datos=ruta, datos_id=marca, datos_solo_leer="yes" if solo_leer else "no")
-    guardar(c)
+    with cambiando() as c:
+        for seccion in c.sections():
+            for x in ("datos", "datos_id", "datos_solo_leer"):
+                c.remove_option(seccion, x)
+        c["pc " + nombre].update(datos=ruta, datos_id=marca, datos_solo_leer="yes" if solo_leer else "no")
 
 
 def buscar_pc(nombre):
@@ -185,20 +197,18 @@ def buscar_pc(nombre):
 
 
 def agregar_pc(nombre, ssh, opciones=""):
-    c = _leer()
-    seccion = "pc " + _nombre_valido(nombre)
-    if seccion in c:
-        raise Error("Ya hay una PC «%s»." % nombre)
-    c[seccion] = {"ssh": _ssh_valido(ssh)}
-    if opciones:
-        c[seccion]["opciones_ssh"] = opciones
-    guardar(c)
+    with cambiando() as c:
+        seccion = "pc " + _nombre_valido(nombre)
+        if seccion in c:
+            raise Error("Ya hay una PC «%s»." % nombre)
+        c[seccion] = {"ssh": _ssh_valido(ssh)}
+        if opciones:
+            c[seccion]["opciones_ssh"] = opciones
 
 
 def quitar_pc(nombre):
-    c = _leer()
-    c.remove_section("pc " + buscar_pc(nombre).nombre)
-    guardar(c)
+    with cambiando() as c:
+        c.remove_section("pc " + buscar_pc(nombre).nombre)
 
 
 @dataclass
@@ -246,6 +256,8 @@ def proyecto(desde=None, raiz=None, copiar=True):
         if sum((d / ".git").exists() for d in hijos) > 3 or (
                 len(hijos) > 40 and not any((base / m).exists() for m in MARCAS)):
             raise Error("%s parece una carpeta con muchos proyectos. Entrá a uno, o poné --raiz." % base)
+    if not raiz and (base / ".enjambre-datos").exists():
+        raise Error("La carpeta a copiar sería la compartida entera (%s). Entrá a la carpeta del proyecto, o poné --raiz." % base)
     opciones = {}
     if (base / ARCHIVO_PROYECTO).exists():
         c = leer_ini(base / ARCHIVO_PROYECTO)

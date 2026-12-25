@@ -71,10 +71,11 @@ def hermana(tarea, reservas):
 def guardable(tarea, pc, medida, reservas):
     """¿Entraría cuando terminen las de enjambre? Si lo que falta lo ocupa otro programa o una
     hermana, guardarle la PC no la ayuda y deja esperando a todas las demás."""
-    vacia = {**medida, "disponible": medida["disponible"] + sum(r.get("usada", 0) for r in reservas)}
-    if any(r.get("gpu") for r in reservas):
+    fijas = [r for r in reservas if r.get("sin_fin")]       # un modelo de IA queda hasta que lo cierran
+    vacia = {**medida, "disponible": medida["disponible"] + sum(r.get("usada", 0) for r in reservas if r not in fijas)}
+    if any(r.get("gpu") for r in reservas) and not any(r.get("gpu") for r in fijas):
         vacia["gpus"] = [{**g, "libre": g["memoria"]} for g in medida["gpus"]]
-    return not hermana(tarea, reservas) and cabe(tarea, capacidad(pc, vacia, []))
+    return not hermana(tarea, reservas) and cabe(tarea, capacidad(pc, vacia, fijas))
 
 
 def elegir(tarea, pcs, medidas, reservas, bloqueadas=()):

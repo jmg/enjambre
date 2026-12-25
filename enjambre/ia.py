@@ -217,7 +217,10 @@ class Copias:
         self.lugar = "modelos/%s/%s" % (modelo["huella"], archivo if archivo.endswith(".gguf") else archivo + ".gguf")
 
     def aca(self, cortar, avisar):
-        with self.candado:
+        while not self.candado.acquire(timeout=0.5):
+            if cortar():
+                raise copia.Cortada
+        try:
             donde = self.modelo["donde"]
             if self.esta not in donde:
                 origen = next(iter(donde))
@@ -233,6 +236,8 @@ class Copias:
                     raise Error("No pude traer el modelo de %s: %s" % (origen, e))
                 donde[self.esta] = str(destino)
             return donde[self.esta]
+        finally:
+            self.candado.release()
 
     def llevar(self, pc, cortar, avisar):
         """Deja allá el programa y el modelo. Devuelve la ruta del modelo en esa PC."""
@@ -417,7 +422,7 @@ def servir(texto, nombres, puerto, cpus, memoria, extra):
                    % (pc.nombre, ocupan[0]["id"], ocupan[0]["comando"][:60]))
         hilos = min(cpus, reparto.capacidad(pc, m, [])["cpus"])
         id_ = base.crear("ia " + alias, proy, cpus=hilos, memoria=memoria_que_pide(pide, pc, m), gpu=bool(m["gpus"]),
-                         opciones={"en": pc.nombre, "sin_copiar": True, "reintentos": 1 << 30})
+                         opciones={"en": pc.nombre, "sin_copiar": True, "sin_fin": True, "reintentos": 1 << 30})
         replica = Replica(pc.nombre, CARPETA / ("%s.sock" % base.tarea(id_)["uid"]))
 
         def decir(que):
@@ -488,7 +493,7 @@ def limpiar():
     """Saca de las otras PCs el programa y los modelos que copió enjambre."""
     if any(f["raiz"] == str(CARPETA) for f in base.lista(vivas=True)):
         raise Error("Hay un modelo prendido: cerralo primero.")
-    for pc in config.pcs():
+    for pc in config.pcs(todas=True):
         if not pc.local:
             try:
                 red.medir(pc)

@@ -117,6 +117,8 @@ def mio(ruta):
 
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config, items):
+    if any(m.kwargs.get("scope") in ("session", "package") for x in items for m in x.iter_markers("dependency")):
+        raise pytest.UsageError("hay tests que dependen de los de otro archivo (dependency, scope). Usa --partes 1")
     mios, ajenos = [], []
     for x in items:
         (mios if mio(str(getattr(x, "path", None) or x.fspath)) else ajenos).append(x)
@@ -188,11 +190,16 @@ def detectar_tests(carpeta):
             n = _archivos(carpeta, js)
             simple = not re.search(r"&&|\|\||[;|><`]|\$\(", s) and not guiones.get("posttest")
             if simple and re.search(r"(^|\s)vitest(\s|$)", s):
+                # Repetida, vitest no la acepta; y con --watch no termina.
+                s = re.sub(r"\s(--passWithNoTests|--watch|-w)(?=\s|$)", "", s)
                 if not re.search(r"vitest\s+(run|related)", s):
                     s = re.sub(r"(^|\s)vitest(\s+watch)?(?=\s|$)", r"\1vitest run", s, count=1)
                 return "vitest", previo + s + " --passWithNoTests --shard={parte}/{partes}", previo + s, n
             if simple and re.search(r"(^|\s)jest(\s|$)", s):
                 s = re.sub(r"\s--watch(All)?(?=\s|$)", "", s)
+                v = re.match(r"\D*(\d+)", str({**datos.get("dependencies", {}), **datos.get("devDependencies", {})}.get("jest")))
+                if v and int(v.group(1)) < 28:      # no conoce --shard, no avisa, y cada parte los corre todos
+                    return "jest", None, previo + s, n
                 return "jest", previo + s + " --passWithNoTests --shard={parte}/{partes}", previo + s, n
             if simple and re.search(r"(^|\s)playwright test(\s|$)", s):
                 return "playwright", previo + s + " --pass-with-no-tests --shard={parte}/{partes}", previo + s, n
@@ -217,6 +224,9 @@ def detectar_tests(carpeta):
 def partes_de_tests(carpeta, partes, extra, util, avisar=lambda texto: None):
     """(nombre, [comandos]). Un solo comando si no conviene o no se puede partir."""
     nombre, molde, entero, archivos = detectar_tests(carpeta)
+    if nombre == "pytest" and {"--lf", "--last-failed", "--sw", "--stepwise"} & set(extra):
+        raise Error("Con pytest repartido no va %s: lo que falló antes queda anotado en la PC donde corrió cada uno. "
+                    "Usá -k, o nombrá los archivos." % " ".join(x for x in extra if x in ("--lf", "--last-failed", "--sw", "--stepwise")))
     extra = "".join(" " + shlex.quote(x) for x in extra)
     partes = min(partes or (util * 2 if util > 1 else 1), max(1, len(archivos)))
     if molde is None or partes < 2:

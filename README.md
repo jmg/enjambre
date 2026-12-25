@@ -176,7 +176,8 @@ Usá modelos de origen conocido: un `.gguf` preparado con malicia puede aprovech
 
 La tarea no depende de la conexión. Si la señal vuelve antes de 75 segundos, sigue todo donde estaba, también las
 copias a medio hacer y los puertos abiertos. Si no vuelve, la tarea empieza de nuevo en otra PC. Antes de eso, la que
-quedó sola corta lo suyo, así nunca corre en las dos a la vez.
+quedó sola corta lo suyo, así no corre en las dos a la vez. La excepción: si la que se suspende es la PC donde corría,
+al despertar puede seguir menos de medio segundo antes de cortarse.
 
 Si suspendés la PC desde la que mandás, al despertar sigue lo que corría en ella. Lo que corría en otras empieza de
 nuevo si durmió más de 75 segundos.
@@ -212,7 +213,7 @@ Opciones de las tareas:
 |---|---|
 | `--en PC` | Solo en esa PC |
 | `--cpus 4`, `--memoria 4G`, `--gpu` | Lo que reserva. Sirve para no saturar la PC; no es un tope. La GPU, solo NVIDIA |
-| `--traer RUTA` | Trae ese archivo o carpeta al terminar; acepta comodines. Nunca pisa lo que acá es más nuevo ni toca `.git` o algo fuera del proyecto |
+| `--traer RUTA` | Trae ese archivo o carpeta al terminar; acepta comodines. Nunca pisa lo que acá es más nuevo ni toca `.git` o algo fuera del proyecto. Con `.` o una carpeta no vienen los `.env` ni `node_modules` o `.venv` |
 | `--limite 10m` | La corta si se pasa |
 | `--prioridad 5` | Más alto, antes |
 | `--una-vez` | No repetirla si se pierde la PC |
@@ -230,6 +231,10 @@ proyectos que esa PC ya tenga. En la PC propia, corre en la carpeta de siempre.
 Python o de Node. Reconoce npm, yarn, pnpm, `requirements*.txt` y `pyproject.toml`. Con uv, Poetry u otra cosa, usá
 `preparar`. Si en una PC no se pueden instalar, la tarea va a otra. En la tuya no instala nada: el proyecto ya tiene que
 andar ahí.
+
+Si al instalar se genera algo a partir de tu código, como un `dist`, se instala de nuevo cada vez que cambia el
+proyecto, para no probar con lo viejo. Si eso tarda, dejá en `preparar` solo las dependencias y poné la compilación en
+el comando: `"npm run build && npm test"`.
 
 **No se copian** `node_modules`, los entornos virtuales de Python, `.git` ni los `.env` (sí `.env.example` y
 `.env.test`). Otros archivos con claves, como un `.pem`, sí se copian si están en el proyecto: sumalos a `excluir`.

@@ -114,8 +114,10 @@ class Ejecutor:
             razones = {p.nombre: reparto.imposible(pedido, reparto.capacidad(p, buenas[p.nombre], []))
                        for p in posibles if p.nombre in buenas}
             if razones and len(razones) == len(posibles) and all(razones.values()):
-                raise Error("Ninguna PC puede con esta tarea: " + "; ".join(
-                    "%s %s" % x for x in razones.items()) + ".")
+                nadie = "; ".join("%s %s" % x for x in razones.items())
+                if not en_pausa:
+                    raise Error("Ninguna PC puede con esta tarea: " + nadie + ".")
+                posibles, sin_datos = [], nadie     # la que está en pausa puede ser la que sirve
             if time.time() - t["visto"] > base.PIDIENDO / 3:
                 base.poner(self.id, visto=time.time())
             # Primero sin tomar la cola: casi siempre no hay lugar, y con muchas esperando nadie más podría escribir.
@@ -230,7 +232,8 @@ class Ejecutor:
             antes = self._foto() if o.get("vivo") else None     # antes de copiar: así no se pierde ningún cambio
             self._copiar(pc, t, c)
         spec = self._spec(t, pc, os.path.normpath(os.path.join(dir_, self.proy.subcarpeta))
-                          if dir_ else "", o.get("inicio", "") + t["comando"])
+                          if dir_ else "", (copia.poner_marca(self.proy, c["n"]) if c and o.get("traer_a") else "")
+                          + o.get("inicio", "") + t["comando"])
         spec["path"] = copia.caminos(self.proy, dir_) if dir_ else []
         testigo = None
         if pc.local and (o.get("datos") or pc.datos and (str(self.proy.raiz) + "/").startswith(pc.datos + "/")):
@@ -238,6 +241,7 @@ class Ejecutor:
         elif o.get("datos"):
             datos.comprobar(pc, self.cortar, self.avisar)
         base.poner(self.id, estado="corriendo")
+        desde = time.time() - 0.02      # la fecha de un archivo puede atrasar unos milésimos
         self.avisar("corriendo en %s" % pc.nombre)
         parar, tunel = threading.Event(), None
         for aca, alla in o.get("puertos") or [] if pc.local else []:
@@ -275,9 +279,9 @@ class Ejecutor:
             base.poner(self.id, estado="trayendo")
             faltan = copia.traer(pc, self.proy, c["n"], o["traer"], destino, self.cortar, self.avisar)
         elif pc.local and destino:
-            faltan = copia.juntar(self.proy, o["traer"], destino)
+            faltan = copia.juntar(self.proy, o["traer"], destino, desde)
         for ruta in faltan:
-            self.avisar("no hay «%s» para traer" % ruta)
+            self.avisar(("esta parte no dejó nada en «%s»" if destino else "no hay «%s» para traer") % ruta)
         return fin
 
     def _cuidar_tunel(self, pc, puertos, p, parar):
@@ -349,9 +353,10 @@ class Ejecutor:
                 if any(sobran):         # primero: donde había una carpeta puede ir un archivo
                     copia.borrar_alla(pc, self.proy, n, *sobran)
                 archivos, carpetas = archivos | ahora[0].keys(), carpetas | ahora[1]
-                copia.llevar(pc, self.proy, n, parar.is_set, borrar=False)
-                despues = self._foto()  # lo que apareció mientras copiaba también pudo haber ido
-                archivos, carpetas = ahora[0].keys() | despues[0].keys(), ahora[1] | despues[1]
+                fue = set()             # también lo que apareció y se borró mientras copiaba
+                copia.llevar(pc, self.proy, n, parar.is_set, borrar=False, fue=fue)
+                archivos = ahora[0].keys() | {x for x in fue if x[-1:] != "/"}
+                carpetas = ahora[1] | {x[:-1] for x in fue if x[-1:] == "/"} - {"."}
                 antes, dicho = ahora, None
                 self.avisar("cambios copiados a %s" % pc.nombre)
             except copia.Cortada:       # terminó la tarea
@@ -390,6 +395,7 @@ class Ejecutor:
                     if sin_lugar:
                         self.avisar("%s: %s" % (pc.nombre, e))
                         o["excluir"] = sorted(set(o.get("excluir", [])) | {pc.nombre})
+                        o["sin_lugar"] = o.get("sin_lugar", 0) + 1      # ahí no corrió: no gasta un intento
                         if o.get("en") or not self._otras(t):
                             nota = "%s: %s" % (pc.nombre, e)
                             break
@@ -402,7 +408,7 @@ class Ejecutor:
                             red.marcar_caida(pc, str(e))
                         nota = "se perdió %s: %s" % (pc.nombre, e)
                     self.avisar(nota)
-                    if t["intentos"] > o.get("reintentos", 2):
+                    if t["intentos"] - o.get("sin_lugar", 0) > o.get("reintentos", 2):
                         codigo = 75
                         break
                     nota = ""

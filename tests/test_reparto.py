@@ -183,6 +183,15 @@ class Datos(unittest.TestCase):
             self.assertRaises(red.Perdida, datos._revisado, texto)
         self.assertRaises(OSError, datos._revisado, '[2, "no"]')
 
+    def test_dos_ordenes_cambian_la_configuracion(self):
+        hilos = [threading.Thread(target=config.agregar_pc, args=("n%d" % i, "n%d" % i)) for i in range(20)]
+        for h in hilos:
+            h.start()
+        for h in hilos:
+            h.join()
+        self.assertEqual(len([x for x in config._leer().sections() if x.startswith("pc n")]), 20)
+        self.assertEqual([x for x in os.listdir(str(self.d)) if "config" in x], ["config.ini"])
+
     def test_orden_sshfs(self):
         orden = datos.orden_sshfs(PC("a", "ana@a", ["-o", "Ciphers=x,y"], tolerancia=60, datos="/mis datos"), "/p")
         self.assertEqual(orden[:3], ["sshfs", "ana@a:/mis datos/.", "/p"])
@@ -385,7 +394,7 @@ from pathlib import Path
 from pytest import hookimpl
 ajenos = []
 config = types.SimpleNamespace(hook=types.SimpleNamespace(pytest_deselected=lambda items: ajenos.extend(items)))
-items = [types.SimpleNamespace(path=f) for f in sorted(Path.cwd().rglob("*")) if f.suffix in (".py", ".rst")
+items = [types.SimpleNamespace(path=f, iter_markers=lambda nombre: []) for f in sorted(Path.cwd().rglob("*")) if f.suffix in (".py", ".rst")
          and "pytest" not in f.parts and f.name not in os.environ.get("FALTA", "").split()]
 if "-p" in sys.argv:
     p, total = import_module(sys.argv[sys.argv.index("-p") + 1]), len(items)
@@ -577,9 +586,10 @@ class Vivo(unittest.TestCase):
         self.poner("cosa/x")
         hay, dicho = [], []
 
-        def llevar(pc, proy, n, cortar=None, avisar=None, borrar=True):
+        def llevar(pc, proy, n, cortar=None, avisar=None, borrar=True, fue=()):
             if (self.d / "a").read_text() == "2" and "rama" not in str(hay):
                 self.poner("rama/x")            # un git checkout a mitad de la copia
+                fue.update(["rama/", "rama/x"])
             subprocess.run(["rsync", "-a", *copia.filtros(proy), "%s/" % self.d, alla], check=True, stderr=subprocess.DEVNULL)
 
         def pasa(*cosas):
@@ -916,7 +926,7 @@ class Copia(unittest.TestCase):
         self.d, self.dichos = Path(t.name).resolve(), []
         for x in ("casa", "bin", "mi proyecto"):
             (self.d / x).mkdir()
-        self.programa("ssh", 'while [ "$1" != pc ]; do shift; done; shift; cd "$D/casa"; exec bash -c "$*"')
+        self.programa("ssh", 'while [ "$1" != pc ]; do shift; done; shift; cd "$D/casa"; export HOME="$PWD"; exec bash -c "$*"')
         # Arma entornos de mentira. Sin python3-venv los deja a medias, como el de verdad.
         self.programa("python3", """[ "$1" != -V ] || { cat "$D/version"; exit; }
 [ "$1 $2 $3" = "-m venv --clear" ] || exit 9
@@ -946,7 +956,8 @@ chmod +x "$4/bin/pip" """)
         (self.aca / ruta).write_text(texto)
 
     def en_alla(self, orden):
-        return subprocess.run(["bash", "-c", orden], cwd=str(self.alla), check=True, stdout=subprocess.PIPE, text=True).stdout
+        return subprocess.run(["bash", "-c", orden], cwd=str(self.alla), check=True, stdout=subprocess.PIPE, text=True,
+                              env={**os.environ, "HOME": str(self.d / "casa")}).stdout
 
     def proy(self, sub=".", **opciones):
         return config.Proyecto(self.aca, sub, opciones)
@@ -1002,15 +1013,23 @@ chmod +x "$4/bin/pip" """)
         listar = "find . ! -name . | LC_ALL=C sort; cat de-aca gana"
         k = dict(preparar=orden, excluir="datos", incluir=".env.x")
         self.assertEqual(self.preparar(**k)[0], 0)
-        self.poner("gana", "de acá")
-        (self.aca / "borrado").unlink()
         self.assertEqual(self.preparar(**k)[0], 0)
         quedo = self.en_alla(listar)
-        self.assertEqual(quedo.split("\n"), ["./.env.x", "./datos", "./datos/x", "./de-aca", "./enlace", "./gana", "./logs", "./sub",
-                                              "./sub/dist", "./sub/dist/con espacio", "originalde acá"])
+        self.assertEqual(quedo.split("\n"), ["./.env.x", "./borrado", "./datos", "./datos/x", "./de-aca", "./enlace", "./gana", "./logs",
+                                              "./sub", "./sub/dist", "./sub/dist/con espacio", "originalg", ""])
         self.assertEqual(self.preparar(**k)[0], 0)
         self.assertEqual((self.en_alla(listar), self.en_alla("cat ../veces")), (quedo, "x\n"))
         self.assertNotIn("datos", self.en_alla("tar -tf ../listo-*.tar"))      # no se borra: guardarlo sería tenerlo dos veces
+        # Si cambia algo del proyecto, lo generado puede haber quedado viejo: se genera otra vez, y se dice.
+        self.poner("de-aca", "cambiado")
+        (self.aca / "borrado").unlink()
+        self.assertEqual(self.preparar(**k)[0], 0)
+        self.assertEqual(self.en_alla("cat ../veces"), "x\nx\n")
+        self.assertIn("Instalo de nuevo: la instalación había generado ./.env.x, y el proyecto cambió.", self.salida)
+        # Y si lo que cambió pisa lo generado, gana lo de acá.
+        self.poner("gana", "de acá")
+        self.assertEqual(self.preparar(**dict(k, preparar="[ -e gana ] || echo g > gana; echo g > otro"))[0], 0)
+        self.assertEqual(self.en_alla("cat gana"), "de acá")
 
     def test_preparar_que_falla(self):
         self.assertEqual(self.preparar(preparar="cd /; echo ROTO; exit 7"), (7, []))
@@ -1061,14 +1080,50 @@ chmod +x "$4/bin/pip" """)
         self.assertEqual(self.traer("./paquetes/*/dist/", "nada/*", "*/hooks"), ["nada/*", "*/hooks"])
         self.assertEqual([(self.aca / "paquetes" / p / "dist/i").read_text() for p in "ab"], ["a\n", "b\n"])
         self.assertEqual(sorted(os.listdir(str(self.aca))), ["paquetes"])
-        self.assertEqual(copia.juntar(self.proy(), ["paquetes/*/dist", "nada", "."], self.aca / "enjambre-resultados/1"), ["nada"])
+        self.poner(".env", "CLAVE=1")
+        self.assertEqual(copia.juntar(self.proy(), ["paquetes/*/dist", "nada", "."], self.aca / "enjambre-resultados/1", 0), ["nada"])
         self.assertEqual((self.aca / "enjambre-resultados/1/paquetes/b/dist/i").read_text(), "b\n")
-        self.assertFalse((self.aca / "enjambre-resultados/1/enjambre-resultados").exists())
+        self.assertEqual(sorted(os.listdir(str(self.aca / "enjambre-resultados/1"))), ["paquetes"])
         # Ni con un comodín se sale por un enlace, aunque apunte a algo que no existe.
         for destino in (self.d, self.d / "no-existe"):
             (self.aca / "paquetes/z").symlink_to(destino)
             self.assertRaises(Error, self.traer, "paquetes/*/dist")
             (self.aca / "paquetes/z").unlink()
+
+    def test_de_cada_parte_solo_lo_suyo(self):
+        self.poner("sal/viejo", "x")
+        self.llevar()
+        r = self.aca / "enjambre-resultados"
+
+        def archivos(d):
+            return sorted(str(x.relative_to(d)) for x in d.rglob("*") if not x.is_dir() or x.is_symlink())
+        for parte, hace in (("1", "echo 1 > sal/uno; ln -s . 'sal/un enlace'"), ("2", "echo 2 > sal/dos; cp -p sal/viejo 'sal/ñ 2'")):
+            self.en_alla(copia.poner_marca(self.proy(), 0) + hace)
+            self.assertEqual(self.traer("sal", "s*/[a-z]*", "nada", destino=r / parte), ["nada"])
+        self.assertEqual(self.traer("sal/viejo", destino=r / "3"), ["sal/viejo"])
+        self.assertEqual((archivos(r / "1"), archivos(r / "2")), (["sal/un enlace", "sal/uno"], ["sal/dos", "sal/ñ 2"]))
+        # Lo mismo cuando la parte corrió acá.
+        desde = time.time() - 0.02
+        self.poner("sal/tres", "3")
+        self.assertEqual(copia.juntar(self.proy(), ["sal", "sal/v*"], r / "4", desde), ["sal/v*"])
+        self.assertEqual(archivos(r / "4"), ["sal/tres"])
+
+    def test_traer_todo_no_trae_claves_ni_entornos(self):
+        self.poner(".env", "la de acá")
+        self.llevar()
+        self.en_alla("echo de allá > .env; echo x > .env.example; mkdir -p .venv web/node_modules; echo x > .venv/a; "
+                     "echo x > web/node_modules/b; echo x > web/c; ln -s falta roto")
+        self.assertEqual(self.traer("."), [])
+        self.assertEqual(sorted(str(x.relative_to(self.aca)) for x in self.aca.rglob("*")), [".env", ".env.example", "roto", "web", "web/c"])
+        self.assertEqual((self.aca / ".env").read_text(), "la de acá")
+        self.assertEqual(self.traer(".venv", "roto"), [])           # si lo nombran, sí
+        self.assertTrue((self.aca / ".venv/a").exists())
+        self.assertTrue([x for x in self.dichos if "«roto» es un enlace a falta" in x], self.dichos)
+
+    def test_claves_que_no_viajan(self):
+        for x in (".env", "web/.env.local", "web/.env.example", "node_modules/m/.env", "a/b/.env", ".envrc"):
+            self.poner(x, "x")
+        self.assertEqual(copia.claves_sin_copiar(self.proy()), [".env", "web/.env.local", "a/b/.env"])
 
     def test_traer_no_pisa_lo_mas_nuevo(self):
         self.poner("sal/1", "vieja")
@@ -1169,7 +1224,7 @@ class Conexion:
     def __init__(self, casa, cmd, antes="", **tarea):
         self.p = subprocess.Popen([sys.executable, "-I", "-c", antes + red.ARRANQUE, "correr"], stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={**os.environ, "HOME": str(casa)})
-        self.mandar(red._sobre() + json.dumps({"uid": "x-1", "dir": "", "cmd": cmd, "nueva": True, **tarea}).encode() + b"\n")
+        self.mandar(red._sobre() + json.dumps({"uid": "x%d-1" % os.getpid(), "dir": "", "cmd": cmd, "nueva": True, **tarea}).encode() + b"\n")
         self.datos, self.cuando = b"", 0
         threading.Thread(target=self._leer, daemon=True).start()
         hasta(lambda: self.datos or self.p.poll() is not None, "contestar")
@@ -1264,15 +1319,16 @@ class Agente(unittest.TestCase):
         self.assertEqual(self.leer("veces"), ["x"])
 
     def test_un_latido_atrasado_no_la_mantiene_viva(self):
-        c = self.entrar("echo $$ > pid; exec sleep 300", corte=2)
-        c.latir()
+        c = self.entrar("echo $$ > pid; exec sleep 300", corte=4)
+        hasta(lambda: c.latir() or (self.d / "pid").exists(), "que arranque")
         pid, n, cuando = self.leer("pid")[0], len(c.datos), c.cuando
-        fin = time.monotonic() + 3
+        fin = time.monotonic() + 6
         while time.monotonic() < fin:       # no recibe nada nuevo porque se frenó la pantalla (less), pero está
             viejo = b"%d %f %f\n" % (n, cuando, time.monotonic())
             c.mandar(viejo)
             time.sleep(0.1)
         self.assertTrue(vivo(pid))
+        hasta(lambda: len(c.datos) > n, "que llegue algo nuevo")
         c.latir()
         c.mandar(b"%d %f %f\n" % (n, cuando - 60, time.monotonic()))        # los dos se cruzaron
         hasta(lambda: c.mandar(viejo) or not vivo(pid), "que se corte", 15)
@@ -1329,7 +1385,7 @@ class Agente(unittest.TestCase):
         maneja, *pids = self.leer("pid")
         c.cerrar()
         with mock.patch.multiple(agente, ACTIVOS=str(self.d / ".enjambre/activos"), TAREAS=str(self.d / ".enjambre/tareas")):
-            self.assertEqual([(a["uid"], a["usada"] > 0) for a in agente.activos()], [("x-1", True)])
+            self.assertEqual([(a["uid"], a["usada"] > 0) for a in agente.activos()], [("x%d-1" % os.getpid(), True)])
             os.kill(int(maneja), signal.SIGKILL)
             hasta(lambda: not vivo(maneja), "morir")
             self.assertTrue(all(map(vivo, pids)))

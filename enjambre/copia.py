@@ -5,6 +5,7 @@ de lo instalado: borrar cN es empezar de cero. Nunca se escribe en las carpetas 
 esa PC ya tenga.
 """
 import atexit
+import fnmatch
 import hashlib
 import json
 import os
@@ -79,7 +80,12 @@ def claves_sin_copiar(proy):
     """Los .env que quedan acá: puede ser la razón de que algo falle allá."""
     if any(x.startswith(".env") for x in proy.lista("incluir")):
         return []
-    return sorted(f.name for f in proy.raiz.glob(".env*") if f.is_file() and f.name not in CLAVES_SI)
+    hay = []
+    for madre, carpetas, archivos in os.walk(proy.raiz):
+        carpetas[:] = [x for x in carpetas if x not in NUNCA]
+        hay += [os.path.relpath(os.path.join(madre, x), proy.raiz) for x in archivos
+                if (x == ".env" or x.startswith(".env.")) and x not in CLAVES_SI]
+    return sorted(hay, key=lambda x: (x.count("/"), x))
 
 
 def _matar(r):
@@ -186,24 +192,32 @@ def borrar_copia(pc, proy, n):
                    stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def llevar(pc, proy, n, cortar=None, avisar=None, borrar=True):
-    """Deja la copia igual a lo de acá. Con borrar=False conserva lo que se haya creado allá."""
+def llevar(pc, proy, n, cortar=None, avisar=None, borrar=True, fue=None):
+    """Deja la copia igual a lo de acá. Con borrar=False conserva lo que se haya creado allá.
+    En fue, un conjunto, anota las rutas que mandó."""
     destino, avisar = carpeta(proy, n), avisar or (lambda texto: None)
     # Lo que se deja de copiar, --delete no lo borra: si cambian las reglas, la copia se hace de cero.
     lugar, reglas = shlex.quote(os.path.dirname(destino)), _huella(os.fsencode("\n".join(filtros(proy))))
     try:
         codigo, salida, error = _rsync(pc, [
-            *(["--delete", "--ignore-errors"] if borrar else []), "--stats", "--chmod=u+rwX",
+            *(["--delete", "--ignore-errors"] if borrar else []), *(["-8", "--out-format=>%n"] if fue is not None else []), "--stats", "--chmod=u+rwX",
             # LC_ALL: los errores se reconocen por su texto en inglés.
-            "--rsync-path=export LC_ALL=C; [ \"$(cat %s/reglas 2>/dev/null)\" = %s ] || rm -rf %s; mkdir -p %s && "
-            "echo %s > %s/reglas && chmod 700 %s && rsync" % (lugar, reglas, lugar, shlex.quote(destino), reglas, lugar, COPIAS),
+            "--rsync-path=export LC_ALL=C; %s mkdir -p %s && chmod 700 %s && rsync" % (
+                # Con --vivo no: ahí adentro está corriendo la tarea.
+                "[ \"$(cat %s/reglas 2>/dev/null)\" = %s ] || rm -rf %s; mkdir -p %s && echo %s > %s/reglas &&" % (
+                    lugar, reglas, lugar, lugar, reglas, lugar) if borrar else "", shlex.quote(destino), COPIAS),
             *filtros(proy), "%s/" % proy.raiz, "%s:%s/" % (pc.ssh, destino)], cortar, avisar)
     except SinLugar:
         if borrar:                  # que no le quede el disco lleno con una copia a medias
             borrar_copia(pc, proy, n)
         raise
+    if fue is not None:
+        fue.update(x[1:] for x in salida.splitlines() if x[:1] == ">")
     if codigo == 23:
         sin_leer, movido, viejo, grave = problemas(error, proy.raiz)
+        if borrar and any("could not make way" in x for x in grave):     # en su lugar hay una carpeta con algo instalado
+            borrar_copia(pc, proy, n)
+            return llevar(pc, proy, n, cortar, avisar)
         if grave:
             raise Error("No pude copiar el proyecto a %s: %s%s" % (
                 pc.nombre, " / ".join(grave[:3])[:600], "" if "Permission denied" not in grave[0] else
@@ -262,17 +276,43 @@ def adentro(proy, aca, ruta):
 AL_TRAER = ["-R", "--no-implied-dirs", "-u", "--exclude=.git", "--exclude=.git/**"]
 
 
+def sin_lo_instalado(ruta):
+    """Lo que no se lleva tampoco se trae, salvo que lo nombren: acá hay otro .venv y otro .env."""
+    partes = ruta.split("/")
+    return ["--include=" + x for x in CLAVES_SI] + ["--exclude=" + x for x in NUNCA + CLAVES_NO
+                                                    if not any(fnmatch.fnmatchcase(y, x) for y in partes)]
+
+
+def _marca(proy, n):
+    return shlex.quote(os.path.dirname(carpeta(proy, n)) + "/parte")
+
+
+def poner_marca(proy, n):
+    """Para correr justo antes de una parte: por la misma copia pasan varias, y así se sabe qué dejó cada
+    una. La pausa: la fecha con la que se compara avanza de a varios milésimos."""
+    return ': > "$HOME"/%s; sleep 0.02\n' % _marca(proy, n)
+
+
 def traer(pc, proy, n, rutas, destino=None, cortar=None, avisar=None):
-    """Trae rutas del proyecto. Nunca borra acá. Devuelve las que no estaban."""
+    """Trae rutas del proyecto. Nunca borra acá. Devuelve las que no estaban. A otro `destino` va solo lo
+    que cambió desde poner_marca()."""
     faltan, aca = [], destino or proy.raiz
     for ruta in [ruta_valida(x, False) for x in rutas]:
         adentro(proy, aca, ruta)
         aca.mkdir(parents=True, exist_ok=True)
         inicio = time.time()
         try:
+            listar, desde = "", ["%s:%s/./%s" % (pc.ssh, carpeta(proy, n), ruta)]
+            if destino:
+                # Los comodines, sin comillas. Por la fecha de cambio y no la de modificación, que cp -p conserva.
+                listar = '(cd %s && find ./%s ! -type d -cnewer "$HOME"/%s -print0) > %s.lista 2>/dev/null; ' % (
+                    shlex.quote(carpeta(proy, n)), re.sub(r"[^*?\[\]]+", lambda x: shlex.quote(x.group(0)), ruta),
+                    _marca(proy, n), _marca(proy, n))
+                desde = ["-0", "--files-from=:%s/parte.lista" % os.path.dirname(carpeta(proy, n)),
+                         "%s:%s/" % (pc.ssh, carpeta(proy, n))]
             codigo, salida, error = _rsync(pc, [
-                *AL_TRAER, "--stats", "--rsync-path=date +rsync-hora:%s >&2; rsync",
-                "%s:%s/./%s" % (pc.ssh, carpeta(proy, n), ruta), "%s/" % aca], cortar, avisar)
+                *AL_TRAER, *sin_lo_instalado(ruta), "--stats", "--rsync-path=" + listar + "date +rsync-hora:%s >&2; rsync",
+                *desde, "%s/" % aca], cortar, avisar)
         except SinLugar:
             raise Error("No queda lugar en el disco de esta PC para traer «%s»." % ruta)
         hora = re.search(r"rsync-hora:(\d+)\n?", error)
@@ -286,19 +326,35 @@ def traer(pc, proy, n, rutas, destino=None, cortar=None, avisar=None):
                 faltan.append(ruta)
         elif codigo not in (0, 24):
             raise Error("No pude traer «%s» de %s: %s" % (ruta, pc.nombre, error[-400:]))
+        elif destino and not re.search(r"Number of files: [1-9]", salida):
+            faltan.append(ruta)
+        if avisar and (aca / ruta).is_symlink() and not (aca / ruta).exists():
+            avisar("«%s» es un enlace a %s, que no vino: traelo también" % (ruta, os.readlink(aca / ruta)))
     return faltan
 
 
-def juntar(proy, rutas, destino):
-    """Como traer(), para una parte que corrió en esta misma PC."""
+def juntar(proy, rutas, destino, desde):
+    """Como traer(), para una parte que corrió en esta misma PC, desde la hora `desde`."""
     faltan = []
     for ruta in [ruta_valida(x, False) for x in rutas]:
-        hay = ["./%s" % x.relative_to(proy.raiz) for x in proy.raiz.glob(ruta)] if ruta != "." else ["."]
+        hay = []
+        for x in proy.raiz.glob(ruta) if ruta != "." else [proy.raiz]:
+            for madre, carpetas, archivos in os.walk(x) if x.is_dir() and not x.is_symlink() else [(x.parent, [], [x.name])]:
+                archivos += [d for d in carpetas if os.path.islink(os.path.join(madre, d))]
+                carpetas[:] = [d for d in carpetas if d not in NUNCA]
+                for y in archivos:
+                    y = os.path.join(madre, y)
+                    try:
+                        if os.lstat(y).st_ctime >= desde:
+                            hay.append(y)
+                    except OSError:         # lo borró otra parte recién
+                        pass
         if not hay:
             faltan.append(ruta)
             continue
         destino.mkdir(parents=True, exist_ok=True)
-        r = subprocess.run(["rsync", "-a", *AL_TRAER, "--exclude=/enjambre-resultados", *hay, "%s/" % destino],
+        r = subprocess.run(["rsync", "-a", *AL_TRAER, *sin_lo_instalado(ruta), "-0", "--files-from=-", "./", "%s/" % destino],
+                           input=b"".join(b"./" + os.fsencode(os.path.relpath(y, proy.raiz)) + b"\0" for y in hay),
                            cwd=str(proy.raiz), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         if r.returncode:
             raise Error("No pude juntar «%s»: %s" % (ruta, r.stderr.decode("utf-8", "replace")[-400:]))
@@ -313,6 +369,16 @@ def _varios(raiz):
         return bool(json.loads((raiz / "package.json").read_text("utf-8")).get("workspaces"))
     except (OSError, ValueError, AttributeError):
         return False
+
+
+def _ignoradas(raiz, carpetas):
+    """Las que git ignora son salida de una compilación: su package.json no es para instalar acá."""
+    try:
+        r = subprocess.run(["git", "check-ignore", *(d.name for d in carpetas)], cwd=str(raiz), stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL)
+        return set(os.fsdecode(r.stdout).splitlines())
+    except OSError:
+        return set()
 
 
 def _extras(texto, seccion):
@@ -335,6 +401,8 @@ def preparacion(proy):
         carpetas = sorted(d for d in proy.raiz.iterdir()
                           if d.is_dir() and not d.is_symlink() and d.name not in NUNCA + ["requirements"]
                           and not d.name.startswith(".") and os.access(d, os.R_OK | os.X_OK))[:40]
+        ignoradas = _ignoradas(proy.raiz, carpetas)
+        carpetas = [d for d in carpetas if d.name not in ignoradas]
     for d in [proy.raiz] + carpetas:
         aca, archivos = [], []
 
@@ -410,14 +478,24 @@ def _con_npx(cual, version, congelado):
 # paso CARPETA HUELLA COMANDO, con la marca al lado de la copia. Si falta, está vacía (se cortó la luz) o
 # era con otro Python, "antes" queda vacía y el .venv se arma de cero. Los archivos nuevos que deja el
 # comando se guardan, porque la copia siguiente los borra: después solo se reponen.
-PASO = r"""lista() { find . \( %s \) ! \( %s \) -prune -o -print0 2>/dev/null | LC_ALL=C sort -z; }
+PASO = r"""lista() { find . \( %s \) ! \( %s \) -prune -o ${1:--print0} 2>/dev/null | LC_ALL=C sort -z; }
 paso() {
-  local m="../listo-$1" v antes
+  local m="../listo-$1" v antes f hizo
+  f=$(lista '-type f -printf %%p-%%s-%%T@\0' | sha256sum)
   v=$({ python3 -V; node -v; } 2>/dev/null); antes=$(cat "$m" 2>/dev/null)
-  [ "$antes" = "$2 $v" ] && tar --skip-old-files -xf "$m.tar" && return
+  if [ "$antes" = "$2 $v" ]; then
+    # lo que generó, como un dist, puede salir de un archivo que cambió
+    hizo=$(tar -tf "$m.tar" | grep -v '\.egg-info/' | grep -m1 '[^/]$')
+    if [ -z "$hizo" ] || [ "$f" = "$(cat "$m.fuente" 2>/dev/null)" ]; then
+      tar --skip-old-files -xf "$m.tar" && return
+    else
+      echo "Instalo de nuevo: la instalación había generado $hizo, y el proyecto cambió."; avisado=si
+    fi
+  fi
   [ "${antes#* }" = "$v" ] || antes=
   rm -f "$m"; [ "$avisado" ] || echo "Instalando dependencias..."; avisado=si
   lista > "$m.antes"
+  echo "$f" > "$m.fuente"
   ( eval "$3" ) || return
   lista | LC_ALL=C comm -z13 "$m.antes" - | tar --null --no-recursion --ignore-failed-read -T - -cf "$m.tar" &&
     echo "$2 $v" > "$m" || rm -f "$m" "$m.tar"
