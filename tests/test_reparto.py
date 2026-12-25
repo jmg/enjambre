@@ -1959,9 +1959,11 @@ class IA(unittest.TestCase):
         self.assertIs(repartidor.elegir([lenta, rapida]), rapida)           # así y todo termina antes
         rapida.en_curso = 20
         self.assertIs(repartidor.elegir([lenta, rapida]), lenta)
-        rapida.en_curso, lenta.en_curso = 0, 1
+        rapida.en_curso, lenta.en_curso, lenta.velocidad = 0, 1, 26
         self.assertIs(repartidor.elegir([lenta, rapida], lenta), lenta)     # ya tiene leída la charla
-        lenta.en_curso = 2
+        lenta.velocidad = 5
+        self.assertIs(repartidor.elegir([lenta, rapida], lenta), rapida)    # se cargó: conviene leerla de nuevo
+        lenta.en_curso, lenta.velocidad = 2, 26
         self.assertIs(repartidor.elegir([lenta, rapida], lenta), rapida)    # llena
         self.assertIs(repartidor.elegir([rapida], lenta), rapida)           # se cayó
         self.assertIsNone(repartidor.elegir([]))
@@ -1974,6 +1976,16 @@ class IA(unittest.TestCase):
         self.assertNotEqual(uno, clave(("system", "s"), ("user", "chau")))
         for raro in (b"", b"[]", b"{", b'{"messages": [1]}', b'{"messages": 5}', b'{"input": "x"}'):
             self.assertIsNone(repartidor.charla(raro), raro)
+
+    def test_aviso_de_que_no_deja_pasar_el_tunel(self):
+        """sshd también contesta «open failed» si allá el modelo se apagó, y ahí no hay nada que tocar en sshd."""
+        for llego, corta, avisa in ((False, False, 1), (True, False, 0), (False, True, 0)):
+            r, dijo = self.replica("a", 1), []
+            r.llego = llego
+            s = mock.Mock(replica=r, cortar=lambda: corta, avisar=dijo.append)
+            with mock.patch.object(ia, "ARRANCA", -1):
+                ia.Servidor._oir(s, [b"channel 3: open failed: connect failed: open failed\n"] * 2)
+            self.assertEqual(len(dijo), avisa, (llego, corta))
 
     def test_que_modelo_es(self):
         aca, alla = modelo("Coder:latest"), modelo("coder:latest", "b" * 12)
@@ -2072,7 +2084,8 @@ class Adelante(unittest.TestCase):
                 if d is not None:
                     self.send_response(200)
                     self.end_headers()
-                    self.wfile.write(json.dumps({"total_slots": 2, "timings": {"predicted_per_second": 50}, **d}).encode())
+                    self.wfile.write(json.dumps(d if isinstance(d, list) else {
+                        "total_slots": 2, "timings": {"predicted_per_second": 50}, **d}).encode())
             do_POST = do_GET
 
             def log_message(self, *_):
@@ -2119,6 +2132,74 @@ class Adelante(unittest.TestCase):
         r = self.prender("a", contestar)
         self.esperar(lambda: self.listas)
         self.assertEqual((r.velocidad, r.lugares, len(veces)), (50, 2, 4))
+
+    def test_se_entera_si_una_se_carga_y_cuando_se_libera(self):
+        """La velocidad de cuando se prendió no vale para siempre. Y una sin pedidos se mide sola, si las otras tienen."""
+        inicio, cargada, sigue = time.monotonic(), threading.Event(), threading.Event()
+        self.addCleanup(sigue.set)
+
+        def contestar(nombre):
+            def f(p):
+                lenta = nombre == "a" and cargada.is_set()
+                if p.path == "/slots":          # dos respuestas a la vez, y otra que recién lee la pregunta
+                    n = int((time.monotonic() - inicio) * (1 if lenta else 40) * 10)
+                    return [{"id_task": i, "is_processing": i < 2, "next_token": [{"n_decoded": n}]} for i in range(3)]
+                if p.path == "/completion":
+                    return {"timings": {"predicted_per_second": 2 if lenta else 50}}
+                if p.path == "/largo":
+                    sigue.wait(30)
+                return {"pc": nombre}
+            return f
+        with mock.patch.object(repartidor, "MIRAR", .1), mock.patch.object(repartidor, "VIEJA", 1), ThreadPoolExecutor(1) as g:
+            a = self.prender("a", contestar("a"))
+            self.esperar(lambda: self.listas)
+            largo = g.submit(self.pedir, "{}", "/largo")
+            self.esperar(lambda: a.en_curso and a.velocidad > 300)      # 2 respuestas a 400
+            inicio, _ = time.monotonic(), cargada.set()
+            b = self.prender("b", contestar("b"))
+            self.esperar(lambda: b.lista and a.velocidad < 25)
+            self.assertEqual({json.loads(self.pedir()[1])["pc"] for _ in range(5)}, {"b"})
+            sigue.set()
+            self.assertEqual(largo.result()[0], 200)
+            self.esperar(lambda: self.pedir() and a.velocidad == 2)     # sin pedidos, la mide sola
+            cargada.clear()
+            self.esperar(lambda: self.pedir() and a.velocidad == 50)
+            self.rep.ultimo = 0
+            time.sleep(1)               # por si estaba midiendo
+            medidas = sum(p.path == "/completion" for p in self.pedidos)
+            time.sleep(2)
+            self.assertEqual(sum(p.path == "/completion" for p in self.pedidos), medidas, "nadie pregunta y les da trabajo")
+
+    def test_sin_poder_mirar_sigue_con_lo_que_sabia(self):
+        """Con «-- --no-slots», llama-server contesta otra cosa."""
+        for raro in ({}, [], [1], [{"is_processing": True}], [{"id_task": 1, "is_processing": True, "next_token": []}], None):
+            r = repartidor.Replica("a", "/x")
+            r.velocidad = 7
+            with mock.patch.object(r, "pedir", lambda *_: raro):
+                r.mirar()
+                r.mirar()
+            self.assertEqual(r.velocidad, 7, raro)
+
+    def test_si_se_prende_de_nuevo_cuenta_desde_cero(self):
+        """El llama-server nuevo repite los números de pedido del que se cayó, con menos tokens."""
+        lleva, caida = [1000], threading.Event()
+
+        def contestar(p):
+            if p.path == "/slots":
+                lleva[0] += 100
+                return [{"id_task": 1, "is_processing": True, "next_token": [{"n_decoded": lleva[0]}]}]
+            return None if caida.is_set() else {}
+        with mock.patch.object(repartidor, "MIRAR", .1):
+            r = self.prender("a", contestar)
+            self.esperar(lambda: self.listas)
+            r.en_curso = 1
+            self.esperar(lambda: r.antes and r.velocidad > 100)
+            caida.set()
+            self.esperar(lambda: not r.lista and not r.antes)
+            lleva[0], r.velocidad, minima = 0, 500, []
+            caida.clear()
+            self.esperar(lambda: minima.append(r.velocidad) or lleva[0] > 500)
+        self.assertGreater(min(minima), 50)
 
     def test_no_le_da_pedidos_antes_de_medirla(self):
         sigue = threading.Event()

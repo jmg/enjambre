@@ -999,12 +999,19 @@ def dato(nombre):
     return sys.argv[sys.argv.index(nombre) + 1]
 
 NACE, PC, NOTAS = time.time(), socket.gethostname(), os.path.expanduser("~/ia-" + dato("--alias"))
+VAN = {}                # tokens que lleva cada respuesta en curso
 assert open(dato("-m"), "rb").read(4) == b"GGUF"
 assert "," not in dato("--host")        # el de verdad lo corta ahí
 
 def anotar(que):
     with open(NOTAS, "a") as f:
         f.write("%s %d\n" % (que, os.getpid()))
+
+def velocidad():
+    try:
+        return float(open(NOTAS + "-velocidad").read())
+    except (OSError, ValueError):
+        return 50
 
 class Pedido(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -1020,13 +1027,21 @@ class Pedido(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
             return self.dar(200 if time.time() - NACE > 1.5 and "nunca" not in NOTAS else 503, {})
+        if self.path == "/slots":
+            return self.dar(200, [{"id_task": k, "is_processing": True, "next_token": [{"n_decoded": int(v)}]} for k, v in list(VAN.items())])
         self.dar(200, {"total_slots": 2, "pc": PC})
 
     def do_POST(self):
         d = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if self.path == "/completion":
-            return self.dar(200, {"timings": {"predicted_per_second": 50}})
+            return self.dar(200, {"timings": {"predicted_per_second": velocidad()}})
         anotar("pedido")
+        if d.get("tokens"):
+            VAN[id(self)] = 0
+            while VAN[id(self)] < d["tokens"]:
+                time.sleep(.1)
+                VAN[id(self)] += velocidad() / 10
+            del VAN[id(self)]
         fin = time.time() + d.get("piensa", 0)
         while time.time() < fin:
             time.sleep(.1)
@@ -1066,7 +1081,7 @@ def empaquetar_llama():
         t.addfile(ficha, io.BytesIO(LLAMA_FALSO.encode()))
     (TMP / "enjambre-ia").write_text(
         "#!/usr/bin/env python3\nimport os, sys\nsys.dont_write_bytecode = True\nsys.path.insert(0, %r)\n"
-        "from enjambre import cli, ia\nia.URL = os.environ.get('LLAMA', 'file://%s')\nia.SUMA = %r\nia.ARRANCA = 8\nsys.exit(cli.main())\n"
+        "from enjambre import cli, ia, repartidor\nrepartidor.VIEJA = 10\nia.URL = os.environ.get('LLAMA', 'file://%s')\nia.SUMA = %r\nia.ARRANCA = 8\nsys.exit(cli.main())\n"
         % (str(RAIZ), TMP / "llama.tar.gz", hashlib.sha256((TMP / "llama.tar.gz").read_bytes()).hexdigest()))
     (TMP / "enjambre-ia").chmod(0o755)
 
@@ -1156,6 +1171,44 @@ def t_ia_reparte():
         igual(c.prendido.wait(20), 0)
         c.prender(listas=["sim-f", "sim-g"])
         assert "copi" not in c.dicho(), "copió el modelo de nuevo"
+
+
+def t_ia_se_carga_una():
+    """La más rápida se carga con otra cosa después de prender: los pedidos van a la otra. Cuando se libera, vuelven."""
+    with ia("carga") as c:
+        def va(velocidad):
+            en_pc("f", "echo %d > ~/ia-carga-velocidad" % velocidad)
+
+        def de_a_uno(n):
+            return [json.loads(c.pedir(charla("n%s" % time.time(), tokens=60))[1])["pc"] for _ in range(n)]
+        va(200)
+        c.prender(listas=["sim-f", "sim-g"])
+        igual(de_a_uno(3), ["sim-f"] * 3)
+        va(4)
+        igual(de_a_uno(4), ["sim-f"] + ["sim-g"] * 3, "no se enteró")
+        va(200)
+        fin = time.time() + con_carga(60)
+        while de_a_uno(1) != ["sim-f"]:
+            assert time.time() < fin, "se liberó y no le volvió a dar"
+
+
+def t_ia_apagarse_no_es_no_dejar_pasar():
+    """Cuando allá se apaga, sshd contesta lo mismo que si tuviera prohibido el túnel. No hay que mandar a tocar sshd_config."""
+    with ia("apaga", pcs="f") as c:
+        c.prender(listas=["sim-f"])
+        time.sleep(9)               # más que ARRANCA
+        ruta, = (c.casa / ".enjambre/ia").glob("*.sock")
+        en_pc("f", "pkill -9 -f 'llama-server.*apaga'")
+        while c.prendido.poll() is None:        # hasta que se da cuenta, el túnel sigue y allá no hay nadie
+            with socket.socket(socket.AF_UNIX) as s:
+                s.settimeout(5)
+                try:
+                    s.connect(str(ruta))
+                    s.recv(1)
+                except OSError:
+                    pass
+            time.sleep(.02)
+        assert "se cerró" in c.dicho() and "sshd_config" not in c.dicho(), c.dicho()
 
 
 def t_ia_de_a_tramos_y_cliente_que_se_va():

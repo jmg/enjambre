@@ -16,6 +16,8 @@ VECES = 3               # PCs que se prueban con un pedido: si las voltea a toda
 JUNTOS = 200            # pedidos a la vez en cada PC, los demás esperan acá: con 1000, sshd se queda sin archivos
 LARGO = 100 << 20       # bytes de un pedido: lo más que acepta llama-server
 CHARLAS = 2000          # conversaciones de las que se recuerda la PC
+MIRAR = 3               # s entre una mirada y otra a cada PC
+VIEJA = 60              # s que vale la velocidad de una PC sin pedidos, mientras las otras tienen
 # Con x-conversation-id, llama-server sigue generando aunque el que preguntó se vaya, y el Stop del chat puede ir a otra PC.
 NO_PASAN = {"connection", "keep-alive", "transfer-encoding", "content-length", "server", "date", "host", "expect", "origin",
             "x-conversation-id"}
@@ -44,12 +46,15 @@ class Replica:
         self.nombre, self.ruta = nombre, str(ruta)
         self.lista, self.velocidad, self.lugares, self.en_curso = False, 0.0, 1, 0
         self.presentada, self.fin = False, threading.Event()
+        self.llego = False              # si contestó algo alguna vez: el túnel anda
+        self.antes, self.vence = None, 0.0
 
     def pedir(self, metodo, camino, dato=None, espera=5):
         c = Conexion(self.ruta, espera)
         try:
             c.request(metodo, camino, None if dato is None else json.dumps(dato), {"Content-Type": "application/json"})
             r = c.getresponse()
+            self.llego = True
             texto = r.read()
             if r.status != 200:
                 raise ValueError("contestó %d" % r.status)
@@ -57,21 +62,41 @@ class Replica:
         finally:
             c.close()
 
-    def medir(self):
+    def medir(self, espera=60):
         """Tokens por segundo: la mejor de tres, porque con la PC ocupada una sola engaña. Si se corta, hay que repetirla."""
-        hasta = time.monotonic() + 15
+        inicio, mejor = time.monotonic(), 0.0
         try:
-            self.lugares = max(1, int(self.pedir("GET", "/props", espera=60)["total_slots"]))
+            self.lugares = max(1, int(self.pedir("GET", "/props", espera=espera)["total_slots"]))
             for _ in range(3):
-                if time.monotonic() < hasta:
-                    r = self.pedir("POST", "/completion", {"prompt": "Uno, dos, tres,", "n_predict": 16, "cache_prompt": False}, 60)
-                    self.velocidad = max(self.velocidad, float(r["timings"]["predicted_per_second"]))
-        except (socket.timeout, ValueError, KeyError, TypeError):
+                if time.monotonic() - inicio < espera / 4:
+                    r = self.pedir("POST", "/completion", {"prompt": "Uno, dos, tres,", "n_predict": 16, "cache_prompt": False}, espera)
+                    mejor = max(mejor, float(r["timings"]["predicted_per_second"]))
+        except socket.timeout:
+            mejor = mejor or 16 / espera
+        except (ValueError, KeyError, TypeError):
             pass                    # con --embeddings, por ejemplo, no genera texto
-        self.velocidad = self.velocidad or 1.0
+        self.velocidad = mejor or 1.0
+        ahora = time.monotonic()
+        self.vence = ahora + max(VIEJA, 20 * (ahora - inicio))      # a una muy ocupada, medirla también le cuesta
 
-    def vigilar(self, al_estar):
-        while not self.fin.wait(3 if self.lista else 1):
+    def mirar(self):
+        """La velocidad de ahora, por lo que avanzó lo que está contestando: puede haberse cargado después de medirla."""
+        try:
+            van = {s["id_task"]: s["next_token"][0]["n_decoded"] for s in self.pedir("GET", "/slots") if s["is_processing"]}
+        except (*CORTES, ValueError, KeyError, TypeError, IndexError):      # con --no-slots, por ejemplo
+            self.antes = None
+            return
+        ahora, antes = time.monotonic(), self.antes
+        self.antes = ahora, van
+        # Con 0 todavía está leyendo la pregunta. Los que recién empiezan cuentan como los que ya venían.
+        avance = [van[x] - antes[1][x] for x in van if antes[1].get(x)] if antes else []
+        if avance:
+            medida = sum(avance) / len(avance) * len(van) / (ahora - antes[0])
+            self.velocidad = max(.05, (self.velocidad + 2 * medida) / 3)     # un tropiezo solo no la hunde
+            self.vence = ahora + VIEJA
+
+    def vigilar(self, al_estar, hay_pedidos):
+        while not self.fin.wait(MIRAR if self.lista else 1):
             try:
                 self.pedir("GET", "/health")
                 if not self.presentada:
@@ -79,16 +104,25 @@ class Replica:
                     self.presentada = self.lista = True
                     al_estar(self)
                 self.lista = True
+                if self.en_curso:
+                    self.mirar()
+                else:
+                    self.antes = None
+                    if time.monotonic() > self.vence and hay_pedidos():
+                        self.medir(20)
             except (*CORTES, ValueError):
-                self.lista = False
+                self.lista, self.antes = False, None        # si se prende de nuevo, cuenta desde cero
 
 
 def elegir(replicas, antes=None):
     """La que terminaría primero, según lo que ya tiene y lo rápida que es. Una conversación vuelve a la de
-    `antes` si no está llena: esa ya leyó lo anterior."""
-    if antes in replicas and antes.en_curso < antes.lugares:
+    `antes`, que ya leyó lo anterior, si no está llena ni quedó mucho más lenta que otra."""
+    def tarda(r):
+        return (r.en_curso + 1) / (r.velocidad or 1)
+    mejor = min(replicas, key=tarda, default=None)
+    if antes in replicas and antes.en_curso < antes.lugares and tarda(antes) <= 4 * tarda(mejor):
         return antes
-    return min(replicas, key=lambda r: (r.en_curso + 1) / (r.velocidad or 1), default=None)
+    return mejor
 
 
 def charla(cuerpo):
@@ -110,12 +144,16 @@ class Repartidor(ThreadingHTTPServer):
 
     def __init__(self, puerto, espera, al_estar):
         self.replicas, self.charlas, self.candado = [], {}, threading.Lock()
-        self.espera, self.al_estar = espera, al_estar
+        self.espera, self.al_estar, self.ultimo = espera, al_estar, 0.0
         super().__init__(("127.0.0.1", puerto), Pedido)
 
     def sumar(self, replica):
         self.replicas.append(replica)
-        threading.Thread(target=replica.vigilar, args=(self.al_estar,), daemon=True).start()
+        threading.Thread(target=replica.vigilar, args=(self.al_estar, self.hay_pedidos), daemon=True).start()
+
+    def hay_pedidos(self):
+        """¿Importa cuál es más rápida? Con una sola PC, o si nadie pregunta, no hay que darle trabajo para medirla."""
+        return len(self.replicas) > 1 and self.ultimo and time.monotonic() - self.ultimo < VIEJA
 
     def sacar(self, replica):
         replica.lista = False
@@ -124,6 +162,7 @@ class Repartidor(ThreadingHTTPServer):
             self.replicas.remove(replica)
 
     def tomar(self, clave, menos):
+        self.ultimo = time.monotonic()
         with self.candado:
             r = elegir([x for x in self.replicas if x.lista and x.en_curso < JUNTOS and x not in menos],
                        self.charlas.get(clave))

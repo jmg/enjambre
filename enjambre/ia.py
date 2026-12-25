@@ -288,7 +288,7 @@ class Servidor(Ejecutor):
                 self.avisar(explicar(x[4:]))
 
     def _intento(self, pc, t):
-        self.replica.presentada = False
+        self.replica.presentada = self.replica.llego = False
         modelo = self.copias.llevar(pc, self.cortar, self.avisar)
         nombre = base.uid_alla(t) + ".sock"         # uno por intento: el anterior puede estar apagándose
         alla = "%s/%s/%s" % (self.casa, ALLA, nombre)
@@ -314,10 +314,11 @@ class Servidor(Ejecutor):
         return p
 
     def _oir(self, quejas):
-        """Hasta que llama-server arranca es normal que no se pueda entrar. sshd dice lo mismo si lo tiene prohibido."""
+        """Hasta que llama-server arranca, y cuando se apaga, es normal que no se pueda entrar. sshd dice lo mismo si lo
+        tiene prohibido, pero entonces no se entró nunca."""
         desde = time.monotonic()
         for x in quejas:
-            if b"open failed" in x and desde and time.monotonic() - desde > ARRANCA:
+            if b"open failed" in x and desde and time.monotonic() - desde > ARRANCA and not self.replica.llego and not self.cortar():
                 self.avisar("el modelo está prendido, pero no llego a él por SSH. En /etc/ssh/sshd_config de esa PC tienen "
                             "que estar en yes AllowTcpForwarding y AllowStreamLocalForwarding. Después, sudo systemctl "
                             "reload ssh y de nuevo este comando")

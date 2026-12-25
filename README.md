@@ -153,7 +153,8 @@ enjambre ia notebook:/datos/modelo.gguf    # uno que está en otra: corre solo a
 Abre un chat en `http://localhost:8378` y una API como la de OpenAI en `http://localhost:8378/v1`, sin clave. Ctrl-C lo
 apaga en todas.
 
-Cada PC corre el modelo entero, y cada pedido va a la que lo terminaría antes. **No acelera una sola conversación:** sirve
+Cada PC corre el modelo entero, y cada pedido va a la que lo terminaría antes. La velocidad de cada una se mira mientras
+contesta: si se carga con otra cosa, le tocan menos pedidos. **No acelera una sola conversación:** sirve
 para tener varias a la vez, procesar muchos textos o sacar la IA de la PC que estás usando.
 
 - **El programa es [llama.cpp](https://github.com/ggml-org/llama.cpp).** Se baja una vez (29 MB, siempre la misma versión, y se
