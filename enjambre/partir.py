@@ -336,7 +336,8 @@ def sin_tests(nombre, registro):
     """¿Dice esa parte que no corrió ninguno? En un «npm test» cualquiera no se puede saber."""
     with open(registro, "rb") as f:
         f.seek(max(0, os.fstat(f.fileno()).st_size - (1 << 16)))
-        texto = re.sub(r"\x1b\[[\d;]*m|^\[enjambre\] .*", "", f.read().decode("utf-8", "replace"), flags=re.M)
+        texto = re.split(r"^\[enjambre\] corriendo .*", f.read().decode("utf-8", "replace"), flags=re.M)[-1]  # sin la instalación
+    texto = re.sub(r"\x1b\[[\d;]*m|^\[enjambre\] .*", "", texto, flags=re.M)
     if nombre == "playwright":          # no dice nada
         return not texto.strip()
     return nombre not in ("npm test", "cargo test") and bool(

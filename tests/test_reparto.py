@@ -375,7 +375,7 @@ class Partes(unittest.TestCase):
                 ("pytest", partir.NINGUNO + "\n", True), ("pytest", "==== 3 passed, 9 deselected in 1s ====\n", False),
                 ("go test", "?   \tx/a\t[no test files]\nok  \tx/b\t0.002s [no tests to run]\n", True),
                 ("go test", "?   \tx/a\t[no test files]\nok  \tx/b\t0.002s\n", False), ("npm test", "No tests found\n", False)):
-            self.poner("reg", "[enjambre] copiando a x\n" + texto + "[enjambre] fin\n")
+            self.poner("reg", "[enjambre] copiando a x\nInstalando...\ntests 5\n[enjambre] corriendo en x\n" + texto + "[enjambre] fin\n")
             self.assertEqual(partir.sin_tests(nombre, self.d / "reg"), espero, (nombre, texto))
 
     def grupo(self, codigos, salida=(), **k):
