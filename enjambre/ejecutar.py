@@ -16,30 +16,52 @@ class Cancelada(Exception):
 
 
 class Grupo:
-    """Copias que comparten las partes de un mismo trabajo: se copia una vez por PC."""
+    """Lo que comparten las partes de un mismo trabajo. Sobre todo las copias: se copia una vez por PC."""
 
     def __init__(self, proy):
-        self.proy, self.copias, self.candado = proy, {}, threading.Lock()
+        self.proy, self.copias, self.viejas, self.candado = proy, {}, [], threading.Lock()
+        self.vistas, self.mal = [], None
 
     def lugar(self, pc, uid):
         with self.candado:
             if pc.nombre not in self.copias:
-                n = base.tomar_copia(pc.nombre, self.proy.clave, uid)
-                self.copias[pc.nombre] = {"n": n, "lista": False, "rota": None, "candado": threading.Lock()}
+                n = base.tomar_copia(pc.ssh, self.proy.clave, uid)      # el nombre se lo pueden cambiar
+                self.copias[pc.nombre] = {"pc": pc, "n": n, "lista": False, "rota": None, "usan": set(),
+                                          "candado": threading.Lock()}
+            self.copias[pc.nombre]["usan"].add(uid)
             return self.copias[pc.nombre]
 
-    def perder(self, pc, c):
-        """Solo si sigue siendo la misma: otra parte puede haber empezado una nueva."""
+    def dejar(self, c, uid, perdida=False):
+        """La parte `uid` ya no usa esa copia. Si la perdió, la próxima arma otra; pero mientras una
+        hermana siga corriendo ahí, el número no se suelta: el que lo tome le borraría lo suyo."""
+        if c is None:
+            return
         with self.candado:
-            if c is None or self.copias.get(pc.nombre) is not c:
-                return
-            del self.copias[pc.nombre]
-            base.soltar_copia(pc.nombre, self.proy.clave, c["n"])
+            c["usan"].discard(uid)
+            if perdida and self.copias.get(c["pc"].nombre) is c:    # si no, otra parte ya empezó una nueva
+                self.viejas.append(self.copias.pop(c["pc"].nombre))
+            if c in self.viejas and not (c["lista"] and c["usan"]):
+                self.viejas.remove(c)
+                base.soltar_copia(c["pc"].ssh, self.proy.clave, c["n"])
 
     def soltar(self):
-        for nombre, c in list(self.copias.items()):
-            base.soltar_copia(nombre, self.proy.clave, c["n"])
+        for c in [*self.copias.values(), *self.viejas]:
+            base.soltar_copia(c["pc"].ssh, self.proy.clave, c["n"])
         self.copias.clear()
+        self.viejas.clear()
+
+    def pcs(self, avisar):
+        """También las que están en pausa. Mientras alguien edita el archivo y está mal o vacío, las
+        de antes: que no se caigan todas las que esperan."""
+        try:
+            self.vistas, self.mal = pcs(todas=True) or self.vistas, None
+        except Error as e:
+            if not self.vistas:
+                raise
+            if str(e) != self.mal:
+                self.mal = str(e)
+                avisar("%s. Mientras, sigo con las PCs de antes." % self.mal.rstrip("."))
+        return self.vistas
 
 
 class Ejecutor:
@@ -76,29 +98,38 @@ class Ejecutor:
                 raise Cancelada
             t = base.tarea(self.id)
             pedido = base.pedido(t)
-            disponibles = pcs()
+            todas = self.grupo.pcs(self.avisar)
+            en_pausa = [p.nombre for p in reparto.permitidas(pedido, todas) if not p.activa]
+            disponibles = [p for p in todas if p.activa]
             posibles = reparto.permitidas(pedido, disponibles)
-            if not posibles:
+            if not posibles and not en_pausa:
                 raise Error("No queda ninguna PC donde correrla" + (
-                    ": «%s» no está o está desactivada." % pedido["en"] if pedido["en"] and not pedido["excluir"]
+                    ": «%s» ya no está." % pedido["en"] if pedido["en"] and not pedido["excluir"]
                     else " (fallaron: %s)." % ", ".join(pedido["excluir"]) if pedido["excluir"] else "."))
             buenas, errores = red.medidas(disponibles)
             razones = {p.nombre: reparto.imposible(pedido, reparto.capacidad(p, buenas[p.nombre], []))
                        for p in posibles if p.nombre in buenas}
-            if len(razones) == len(posibles) and all(razones.values()):
+            if razones and len(razones) == len(posibles) and all(razones.values()):
                 raise Error("Ninguna PC puede con esta tarea: " + "; ".join(
                     "%s %s" % x for x in razones.items()) + ".")
-            with base.abrir(True) as con:
-                base.limpiar_muertas(con)
-                destino = reparto.turno(t["uid"], base.en_espera(con), disponibles, buenas,
-                                        base.reservas(con, buenas), time.time())
-                if destino:
-                    con.execute("UPDATE tareas SET estado='copiando', pc=?, empezo=COALESCE(empezo,?), "
-                                "intentos=intentos+1, usada=0 WHERE id=?", (destino, time.time(), self.id))
-                    return next(p for p in disponibles if p.nombre == destino)
+            if time.time() - t["visto"] > base.PIDIENDO / 3:
+                base.poner(self.id, visto=time.time())
+            # Primero sin tomar la cola: casi siempre no hay lugar, y con muchas esperando nadie más podría escribir.
+            for tomar in (False, True):
+                with base.abrir(tomar) as con:
+                    base.limpiar_muertas(con)
+                    destino = reparto.turno(t["uid"], base.en_espera(con, t), disponibles, buenas,
+                                            base.reservas(con, buenas), time.time())
+                    if destino and tomar:
+                        con.execute("UPDATE tareas SET estado='copiando', pc=?, empezo=COALESCE(empezo,?), "
+                                    "intentos=intentos+1, usada=0 WHERE id=?", (destino, time.time(), self.id))
+                        return next(p for p in disponibles if p.nombre == destino)
+                if not destino:
+                    break
             if time.monotonic() > avisado:
                 texto = "esperando lugar" if any(p.nombre in buenas for p in posibles) else \
-                    "ninguna PC contesta (%s)" % "; ".join("%s: %s" % x for x in errores.items())
+                    "ninguna PC contesta (%s)" % "; ".join("%s: %s" % x for x in errores.items()) if posibles else \
+                    "en pausa: %s. Para que siga: enjambre pc activar %s" % (", ".join(en_pausa), en_pausa[0])
                 if texto != dicho:
                     self.avisar(texto)
                     dicho = texto
@@ -282,12 +313,18 @@ class Ejecutor:
                 except (red.Perdida, Error, subprocess.TimeoutExpired) as e:
                     self.avisar(str(e))
 
+    def _otras(self, t):
+        """Las PCs que le quedan a una que ya falló en alguna."""
+        return reparto.permitidas(base.pedido(t), [p for p in self.grupo.pcs(self.avisar) if p.activa])
+
     def correr(self):
         """Devuelve el código de salida del comando."""
         estado, codigo, nota = "error", 1, ""
         dueno, inicio = base.yo()
-        base.poner(self.id, dueno=dueno, dueno_inicio=inicio)
+        # Si tardó en arrancar, ya la dieron por muerta: vuelve a la cola.
+        base.poner(self.id, dueno=dueno, dueno_inicio=inicio, estado="espera", termino=None, nota="")
         self.registro = open(base.registro(self.id), "ab", buffering=0)
+        t = base.tarea(self.id)
         try:
             while True:
                 pc = self.esperar_lugar()
@@ -300,12 +337,12 @@ class Ejecutor:
                 except red.Perdida as e:
                     if self.cortar():
                         raise Cancelada
-                    self.grupo.perder(pc, self._c)
+                    self.grupo.dejar(self._c, t["uid"], perdida=True)
                     o = t["opciones"]
                     if isinstance(e, red.SinLugar):
                         self.avisar("%s: %s" % (pc.nombre, e))
                         o["excluir"] = sorted(set(o.get("excluir", [])) | {pc.nombre})
-                        if o.get("en") or not reparto.permitidas(base.pedido(t), pcs()):
+                        if o.get("en") or not self._otras(t):
                             nota = "%s: %s" % (pc.nombre, e)
                             break
                         base.poner(self.id, estado="espera", pc=None, opciones=json.dumps(o))
@@ -317,7 +354,7 @@ class Ejecutor:
                         break
                     if not o.get("en"):
                         o["excluir"] = sorted(set(o.get("excluir", [])) | {pc.nombre})
-                        if not reparto.permitidas(base.pedido(t), pcs()):
+                        if not self._otras(t):
                             o["excluir"] = []       # ya fallaron todas: que vuelva la que vuelva
                     self.avisar("vuelve a la cola")
                     base.poner(self.id, estado="espera", pc=None, opciones=json.dumps(o))
@@ -332,6 +369,7 @@ class Ejecutor:
             raise
         finally:
             base.poner(self.id, estado=estado, codigo=codigo, termino=time.time(), nota=nota)
+            self.grupo.dejar(self._c, t["uid"])
             if self.grupo_propio:
                 self.grupo.soltar()
             self.registro.close()

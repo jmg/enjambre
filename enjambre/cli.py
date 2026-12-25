@@ -335,7 +335,7 @@ def c_ver(a):
             salida_directa("o", datos)
         if not a.seguir or not viva:
             break
-        with base.abrir(True) as con:
+        with base.abrir() as con:
             base.limpiar_muertas(con)
         time.sleep(0.5)
     t = base.tarea(a.id)

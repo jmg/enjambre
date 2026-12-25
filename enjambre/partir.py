@@ -165,14 +165,15 @@ def correr_grupo(proy, partes, opciones, *, cpus, memoria, gpu, prioridad, todo=
     nombre_grupo = "g%x" % time.time_ns()
     ancho = max(len(e) for e, _ in partes)
     tareas = []
-    for i, (etiqueta, comando) in enumerate(partes, 1):
-        o = dict(opciones)
-        if o.get("traer"):
-            o["traer"] = [rellenar(r, parte=i, partes=len(partes)) for r in o["traer"]]
-            if separar:
-                o["traer_a"] = "enjambre-resultados/%s/parte-%d" % (separar, i)
-        tareas.append((base.crear(comando, proy, etiqueta=etiqueta, grupo=nombre_grupo, cpus=cpus,
-                                  memoria=memoria, gpu=gpu, prioridad=prioridad, opciones=o), etiqueta))
+    with base.abrir(True) as con:       # todas de una vez: pueden ser miles
+        for i, (etiqueta, comando) in enumerate(partes, 1):
+            o = dict(opciones)
+            if o.get("traer"):
+                o["traer"] = [rellenar(r, parte=i, partes=len(partes)) for r in o["traer"]]
+                if separar:
+                    o["traer_a"] = "enjambre-resultados/%s/parte-%d" % (separar, i)
+            tareas.append((base.crear(comando, proy, etiqueta=etiqueta, grupo=nombre_grupo, cpus=cpus, memoria=memoria,
+                                      gpu=gpu, prioridad=prioridad, opciones=o, con=con), etiqueta))
     terminadas = []
 
     def una(par):

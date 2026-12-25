@@ -18,7 +18,8 @@ ARRANQUE = ("import sys;n=int(sys.stdin.buffer.readline());"
             "exec(compile(sys.stdin.buffer.read(n),'agente','exec'),{'__name__':'agente'})")
 SILENCIO = 12    # s sin noticias: se tira esa conexión y se abre otra
 FRESCA = 4       # s que vale una medida
-
+PASADA = 15      # s más que se la puede usar mientras otro enjambre toma la nueva
+MIDIENDO = threading.Lock()
 
 # Con esto no sirve insistir: no es la señal.
 SIN_VUELTA = ("Permission denied", "Host key verification failed", "Too many authentication failures")
@@ -110,11 +111,23 @@ def cortar_alla(pc, uids):
 
 def medidas(pcs, fresca=FRESCA):
     """{nombre: medida} de las que contestan. Guarda todo para la cola y el panel."""
-    ahora = time.time()
+    with MIDIENDO:      # las partes de un trabajo preguntan todas juntas: con la medida de una alcanza
+        return _medidas(pcs, fresca)
+
+
+def _me_toca(con, f, fresca):
+    """¿Hay que medir esa PC? Entre varios enjambres la mide uno, y los demás siguen con la de recién."""
+    pasada = time.time() - max(f["hora"] + fresca, f["caida_hasta"])
+    if pasada <= 0 or pasada > PASADA or not fresca:
+        return pasada > 0
+    return not f["midiendo"] and con.execute("UPDATE medidas SET midiendo=1 WHERE pc=? AND hora=? AND midiendo=0",
+                                             (f["pc"], f["hora"])).rowcount
+
+
+def _medidas(pcs, fresca):
     with base.abrir() as con:
         filas = {f["pc"]: dict(f) for f in con.execute("SELECT * FROM medidas")}
-    viejas = [p for p in pcs if p.nombre not in filas
-              or (ahora - filas[p.nombre]["hora"] > fresca and ahora > filas[p.nombre]["caida_hasta"])]
+        viejas = [p for p in pcs if p.nombre not in filas or _me_toca(con, filas[p.nombre], fresca)]
 
     def una(pc):
         # Una que ya estaba apagada no tiene que demorar cada comando.
