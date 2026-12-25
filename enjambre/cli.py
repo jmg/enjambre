@@ -7,6 +7,7 @@ import shlex
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -570,6 +571,10 @@ def main(argv=None):
     except UnicodeEncodeError as e:
         print("enjambre: hay un nombre que no es UTF-8, y acá no lo puedo usar: %s"
               % config.sin_control(os.fsencode(e.object).decode("utf-8", "replace"))[:300], file=sys.stderr)
+        return 2
+    except sqlite3.Error as e:
+        print("enjambre: no puedo usar la cola de %s (%s). ¿Queda lugar en el disco?" % (config.DIR_DATOS, e),
+              file=sys.stderr)
         return 2
     except BrokenPipeError:         # enjambre cola | head
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
