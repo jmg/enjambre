@@ -114,7 +114,8 @@ para tener varias a la vez, procesar muchos textos o sacar la IA de la PC que es
   error y hay que preguntar de nuevo.
 - **No abre puertos en las otras PCs**, y en esta solo entra tu usuario.
 - `--cpus`, `--memoria` y `--puerto` cambian lo que usa. Lo que va después de `--` es para llama-server: `-- -c 32768`.
-- `enjambre limpiar --ia` borra de las otras PCs el programa y los modelos que copió.
+- `enjambre limpiar --ia` borra de las otras PCs el programa y los modelos que copió. De esta solo dice cuánto ocupan y en
+  qué carpeta.
 
 Usá modelos de origen conocido: un `.gguf` preparado con malicia puede aprovechar una falla del programa que lo abre.
 
@@ -208,8 +209,9 @@ Por PC, en `~/.config/enjambre/config.ini`:
 - Los contenedores de Docker que deje prendidos una tarea no se apagan solos.
 - `correr`, `tests` y `partir` ejecutan código del proyecto: no los uses en un repo en el que no confíes.
 - Para algo de pocos segundos, copiar puede tardar más que correrlo.
-- `enjambre ia`: el modelo tiene que entrar entero en una PC. Una que estaba apagada al empezar no se suma después, y los
-  que vienen en varios archivos no se copian.
+- `enjambre ia`: el modelo tiene que entrar entero en una PC, y va uno por placa: el segundo espera. Una PC que estaba
+  apagada al empezar no se suma después, y los modelos que vienen en varios archivos no se copian. Si recargás el chat a
+  mitad de una respuesta, se corta.
 
 ## Problemas comunes
 

@@ -1,13 +1,20 @@
+import http.client
 import json
 import os
+import resource
+import socket
+import socketserver
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from unittest import mock
 
-from enjambre import base, config, copia, ia, modelos, partir, repartidor, reparto
+from enjambre import agente, base, config, copia, ia, modelos, partir, repartidor, reparto
 from enjambre.config import PC, Error
 
 
@@ -100,6 +107,12 @@ class Reparto(unittest.TestCase):
         self.assertIsNone(self.turno("1", [tarea("1", gpu=True)], m, {"b": [tarea("x", 1, gpu=True)]}))
         self.assertIsNone(self.turno("1", [tarea("1", gpu=True, gpu_memoria=5500)], m))
         self.assertIn("GPU", reparto.imposible(tarea("1", gpu=True), reparto.capacidad(A, m["a"], [])))
+
+    def test_placa_que_no_llego_a_contestar(self):
+        muda = reparto.capacidad(A, {**medida(), "placa_muda": True}, [])
+        self.assertIsNone(reparto.imposible(tarea("t", gpu=True), muda))
+        self.assertFalse(reparto.cabe(tarea("t", gpu=True), muda))
+        self.assertTrue(reparto.cabe(tarea("t"), muda))
 
     def test_una_por_pc_y_excluidas(self):
         m = {"a": medida(), "b": medida(uso=.9)}
@@ -244,6 +257,20 @@ class Cola(unittest.TestCase):
             self.assertTrue(base.hubo_cortes(60))
 
 
+class Agente(unittest.TestCase):
+    def test_nombre_de_proceso_que_no_es_utf8(self):
+        """Linux lo corta en 15 bytes, aunque caiga en el medio de una letra."""
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "stat").write_bytes(b"7 (aaaaaaaaaaaaaa\xc3) S 1 7 7")
+            self.assertEqual(agente.leer(d + "/stat").rsplit(")", 1)[1].split(), ["S", "1", "7", "7"])
+
+    def test_nvidia_smi_lento(self):
+        with mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired("nvidia-smi", 4)):
+            self.assertIsNone(agente.placas())
+        with mock.patch("subprocess.run", side_effect=FileNotFoundError):
+            self.assertEqual(agente.placas(), [])
+
+
 def modelo(nombre="m:latest", huella="a" * 12, bytes_=4 << 30):
     return {"nombre": nombre, "ruta": "/r/" + nombre, "bytes": bytes_, "huella": huella}
 
@@ -314,6 +341,7 @@ class IA(unittest.TestCase):
                                    (hallado(libc="glibc 2.31"), suyo, 1, "22.04"), (hallado(arquitectura="aarch64"), suyo, 1, "aarch64"),
                                    (hallado(casa="/" + "x" * 80), suyo, 1, "larga")):
             self.assertIn(dice, ia.por_que_no(pc, m, d, que, pide))
+        self.assertIn("para llama.cpp", ia.por_que_no(pc, {**m, "disco_libre": 100}, hallado(), suyo, 1))
 
     def test_modelos_de_ollama(self):
         with tempfile.TemporaryDirectory() as d:
@@ -352,6 +380,148 @@ class IA(unittest.TestCase):
     def test_lo_que_falta(self):
         self.assertIn("apt install libgomp1", ia.explicar("falta \tlibgomp.so.1 => not found"))
         self.assertIn("22.04", ia.explicar("falta ./llama-server: /lib/libc.so.6: version `GLIBC_2.38' not found (required by x)"))
+
+
+class Adelante(unittest.TestCase):
+    """El repartidor de «enjambre ia», con llama-server de mentira en este mismo proceso."""
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.dir, self.pedidos, self.listas = d.name, [], []
+        self.rep = repartidor.Repartidor(0, 1.5, self.listas.append)
+        self.addCleanup(self.rep.server_close)
+        self.addCleanup(self.rep.shutdown)
+        threading.Thread(target=self.rep.serve_forever, args=(.05,), daemon=True).start()
+
+    def prender(self, nombre, contestar=lambda pedido: {}):
+        """`contestar` recibe cada pedido y devuelve qué dar, o None para cortar la conexión."""
+        prueba = self
+
+        class Falso(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                prueba.pedidos.append(self)
+                d = contestar(self)
+                if d is not None:
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"total_slots": 2, "timings": {"predicted_per_second": 50}, **d}).encode())
+            do_POST = do_GET
+
+            def log_message(self, *_):
+                pass
+
+        class Servidor(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+            daemon_threads, request_queue_size = True, 512
+        s = Servidor(os.path.join(self.dir, nombre), Falso)
+        threading.Thread(target=s.serve_forever, args=(.05,), daemon=True).start()
+        self.addCleanup(s.server_close)
+        self.addCleanup(s.shutdown)
+        r = repartidor.Replica(nombre, s.server_address)
+        self.addCleanup(r.fin.set)
+        self.rep.sumar(r)
+        return r
+
+    def esperar(self, f):
+        fin = time.time() + 30
+        while not f():
+            self.assertLess(time.time(), fin)
+            time.sleep(.02)
+
+    def pedir(self, cuerpo="{}", camino="/v1/chat/completions", **cabeceras):
+        c = http.client.HTTPConnection("127.0.0.1", self.rep.server_port, timeout=60)
+        c._validate_path = lambda _: None
+        try:
+            c.putrequest("POST", camino)
+            for k, v in {"Content_Length": str(len(cuerpo)), **cabeceras}.items():
+                c.putheader(k.replace("_", "-"), v)
+            c.endheaders(cuerpo.encode())
+            r = c.getresponse()
+            return r.status, r.read().decode()
+        finally:
+            c.close()
+
+    def test_mide_de_nuevo_si_se_corta(self):
+        veces = []
+
+        def contestar(p):
+            if p.path == "/completion":
+                veces.append(1)
+                return None if len(veces) == 1 else {}
+            return {}
+        r = self.prender("a", contestar)
+        self.esperar(lambda: self.listas)
+        self.assertEqual((r.velocidad, r.lugares, len(veces)), (50, 2, 4))
+
+    def test_no_le_da_pedidos_antes_de_medirla(self):
+        sigue = threading.Event()
+        self.prender("a", lambda p: sigue.wait(20) and {} if p.path == "/props" else {})
+        self.esperar(lambda: any(p.path == "/props" for p in self.pedidos))
+        self.assertEqual(self.pedir()[0], 503)
+        sigue.set()
+        self.esperar(lambda: self.listas)
+        self.assertEqual(self.pedir()[0], 200)
+
+    def test_la_tolerancia_corre_desde_que_no_hay_ninguna(self):
+        """Un pedido que ya llevaba más que eso también espera a que la PC vuelva."""
+        def contestar(p):
+            if p.path == "/v1/chat/completions" and not hasattr(self, "corto"):
+                self.corto = time.sleep(2)          # más que la tolerancia
+                r.lista = False
+                threading.Timer(.2, setattr, (r, "lista", True)).start()
+                return None
+            return {}
+        r = self.prender("a", contestar)
+        self.esperar(lambda: self.listas)
+        self.assertEqual(self.pedir()[0], 200)
+
+    def test_llenas_esperan_su_turno(self):
+        """Más que la tolerancia, y sin mandarle a la PC más de JUNTOS."""
+        ahora, maximo, candado = [0], [0], threading.Lock()
+
+        def contestar(p):
+            if p.path != "/v1/chat/completions":
+                return {}
+            with candado:
+                ahora[0] += 1
+                maximo[0] = max(maximo[0], ahora[0])
+            time.sleep(.5)
+            with candado:
+                ahora[0] -= 1
+            return {}
+        self.prender("a", contestar)
+        self.esperar(lambda: self.listas)
+        with mock.patch.object(repartidor, "JUNTOS", 3), ThreadPoolExecutor(12) as g:
+            self.assertEqual({x[0] for x in g.map(lambda _: self.pedir(), range(12))}, {200})
+        self.assertEqual(maximo[0], 3)
+
+    def test_con_mas_de_mil_archivos_abiertos(self):
+        blando, duro = resource.getrlimit(resource.RLIMIT_NOFILE)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (min(duro, 4096), duro))
+        abiertos = [os.open(os.devnull, os.O_RDONLY) for _ in range(1100)]
+        try:
+            self.prender("a")
+            self.esperar(lambda: self.listas)
+            self.assertEqual(self.pedir()[0], 200)
+        finally:
+            for x in abiertos:
+                os.close(x)
+            resource.setrlimit(resource.RLIMIT_NOFILE, (blando, duro))
+
+    def test_pedidos_raros(self):
+        r = self.prender("a")
+        self.esperar(lambda: self.listas)
+        self.pedidos.clear()
+        for esperado, pedido in ((400, {"camino": "/v1/mod\x7fels"}), (413, {"Content_Length": "1000000000000"}),
+                                 (411, {"Content_Length": "1" * 5000}), (411, {"Content_Length": "\xb2"}), (411, {"Content_Length": "-1"})):
+            cod, texto = self.pedir("", **pedido)
+            self.assertEqual(cod, esperado, pedido)
+            self.assertIn("enjambre: ", json.loads(texto)["error"]["message"])
+        self.assertTrue(r.lista, "la dio por caída")
+        self.assertEqual([p.path for p in self.pedidos if p.path != "/health"], [])
+        self.pedir(X_Conversation_Id="c", X_Otra="o")
+        self.assertEqual([(p.headers["X-Conversation-Id"], p.headers["X-Otra"]) for p in self.pedidos if p.path != "/health"], [(None, "o")])
 
 
 class Textos(unittest.TestCase):

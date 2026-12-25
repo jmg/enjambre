@@ -1,6 +1,7 @@
 """Una sola dirección para varios llama-server: elige a cuál va cada pedido y pasa lo que contesta tal cual llega."""
 import http.client
 import json
+import re
 import select
 import socket
 import sys
@@ -13,8 +14,12 @@ from .panel import es_mia
 
 ACA = ("localhost", "127.0.0.1")
 VECES = 3               # PCs que se prueban con un pedido: si las voltea a todas, el problema es el pedido
+JUNTOS = 200            # pedidos a la vez en cada PC, los demás esperan acá: con 1000, sshd se queda sin archivos
+LARGO = 100 << 20       # bytes de un pedido: lo más que acepta llama-server
 CHARLAS = 2000          # conversaciones de las que se recuerda la PC
-NO_PASAN = {"connection", "keep-alive", "transfer-encoding", "content-length", "server", "date", "host", "expect", "origin"}
+# Con x-conversation-id, llama-server sigue generando aunque el que preguntó se vaya, y el Stop del chat puede ir a otra PC.
+NO_PASAN = {"connection", "keep-alive", "transfer-encoding", "content-length", "server", "date", "host", "expect", "origin",
+            "x-conversation-id"}
 CORTES = (OSError, http.client.HTTPException)
 
 
@@ -48,21 +53,21 @@ class Replica:
             r = c.getresponse()
             texto = r.read()
             if r.status != 200:
-                raise OSError("contestó %d" % r.status)
+                raise ValueError("contestó %d" % r.status)
             return json.loads(texto)
         finally:
             c.close()
 
     def medir(self):
-        """Tokens por segundo: la mejor de tres, porque con la PC ocupada una sola engaña."""
+        """Tokens por segundo: la mejor de tres, porque con la PC ocupada una sola engaña. Si se corta, hay que repetirla."""
         hasta = time.monotonic() + 15
         try:
-            self.lugares = max(1, int(self.pedir("GET", "/props")["total_slots"]))
+            self.lugares = max(1, int(self.pedir("GET", "/props", espera=60)["total_slots"]))
             for _ in range(3):
                 if time.monotonic() < hasta:
                     r = self.pedir("POST", "/completion", {"prompt": "Uno, dos, tres,", "n_predict": 16, "cache_prompt": False}, 60)
                     self.velocidad = max(self.velocidad, float(r["timings"]["predicted_per_second"]))
-        except (*CORTES, ValueError, KeyError, TypeError):
+        except (socket.timeout, ValueError, KeyError, TypeError):
             pass                    # con --embeddings, por ejemplo, no genera texto
         self.velocidad = self.velocidad or 1.0
 
@@ -70,11 +75,11 @@ class Replica:
         while not self.fin.wait(3 if self.lista else 1):
             try:
                 self.pedir("GET", "/health")
-                self.lista = True
                 if not self.presentada:
-                    self.medir()
-                    self.presentada = True
+                    self.medir()            # antes de darle pedidos, que la harían parecer lenta
+                    self.presentada = self.lista = True
                     al_estar(self)
+                self.lista = True
             except (*CORTES, ValueError):
                 self.lista = False
 
@@ -102,7 +107,7 @@ def charla(cuerpo):
 
 class Repartidor(ThreadingHTTPServer):
     daemon_threads = True
-    request_queue_size = 128
+    request_queue_size = 4096
 
     def __init__(self, puerto, espera, al_estar):
         self.replicas, self.charlas, self.candado = [], {}, threading.Lock()
@@ -121,7 +126,8 @@ class Repartidor(ThreadingHTTPServer):
 
     def tomar(self, clave, menos):
         with self.candado:
-            r = elegir([x for x in self.replicas if x.lista and x not in menos], self.charlas.get(clave))
+            r = elegir([x for x in self.replicas if x.lista and x.en_curso < JUNTOS and x not in menos],
+                       self.charlas.get(clave))
             if r:
                 r.en_curso += 1
                 if clave is not None:
@@ -151,11 +157,13 @@ class Pedido(BaseHTTPRequestHandler):
             return self.negar(403, "Este modelo es de otro usuario")
         if self.headers.get("Host", "").rsplit(":", 1)[0] not in ACA or origen and urlsplit(origen).hostname not in ACA:
             return self.negar(403, "Solo desde esta PC, por http://localhost")
-        if not self.path.isascii():
+        if not re.fullmatch("[!-~]+", self.path):
             return self.negar(400, "La dirección tiene letras que van codificadas con %")
         largo = self.headers.get("Content-Length", "0")
-        if self.headers.get("Transfer-Encoding") or not largo.isdigit():
-            return self.negar(411, "Falta Content-Length")
+        if self.headers.get("Transfer-Encoding") or not re.fullmatch("[0-9]{1,20}", largo):
+            return self.negar(411, "Falta Content-Length, o no es un número")
+        if int(largo) > LARGO:
+            return self.negar(413, "El pedido es demasiado grande: hasta %d MB" % (LARGO >> 20))
         cuerpo = self.rfile.read(int(largo))
         if len(cuerpo) < int(largo):
             self.close_connection = True
@@ -168,15 +176,16 @@ class Pedido(BaseHTTPRequestHandler):
     do_GET = do_POST = do_DELETE = do_OPTIONS = atender
 
     def repartir(self, cuerpo):
-        clave, hasta, fallaron, error = charla(cuerpo), time.monotonic() + self.server.espera, [], ""
+        clave, sin_nadie, fallaron, error = charla(cuerpo), None, [], ""
         while len(fallaron) < VECES:
             r = self.server.tomar(clave, fallaron) or self.server.tomar(clave, ())
-            if not r:
-                if time.monotonic() > hasta:
+            if not r:                       # con todas llenas espera su turno; sin ninguna, hasta la tolerancia
+                sin_nadie = None if any(x.lista for x in self.server.replicas) else sin_nadie or time.monotonic()
+                if sin_nadie and time.monotonic() - sin_nadie > self.server.espera:
                     return self.negar(503, "Ninguna PC tiene el modelo listo" + (" (%s)" % error if error else ""))
                 self.sigue(.3)
                 continue
-            c = Conexion(r.ruta)
+            c, sin_nadie = Conexion(r.ruta), None
             try:
                 try:
                     respuesta, datos = self.preguntar(c, cuerpo)
@@ -193,12 +202,15 @@ class Pedido(BaseHTTPRequestHandler):
     def sigue(self, espera=None, sock=None):
         """Espera a que `sock` tenga algo, atento a que el cliente no se haya ido."""
         while True:
-            listos = select.select([self.connection] + ([sock] if sock else []), [], [], espera)[0]
-            if self.connection not in listos:
+            p = select.poll()
+            for s in [self.connection] + ([sock] if sock else []):
+                p.register(s, select.POLLIN)
+            listos = [fd for fd, _ in p.poll(espera and espera * 1000)]
+            if self.connection.fileno() not in listos:
                 return
             if not self.connection.recv(1, socket.MSG_PEEK):
                 raise SeFue
-            if sock in listos:
+            if sock and sock.fileno() in listos:
                 return
             time.sleep(.3)              # ya mandó el pedido siguiente
             if espera:

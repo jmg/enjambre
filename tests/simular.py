@@ -892,6 +892,7 @@ def dato(nombre):
 
 NACE, PC, NOTAS = time.time(), socket.gethostname(), os.path.expanduser("~/ia-" + dato("--alias"))
 assert open(dato("-m"), "rb").read(4) == b"GGUF"
+assert "," not in dato("--host")        # el de verdad lo corta ahí
 
 def anotar(que):
     with open(NOTAS, "a") as f:
@@ -920,7 +921,10 @@ class Pedido(BaseHTTPRequestHandler):
         anotar("pedido")
         fin = time.time() + d.get("piensa", 0)
         while time.time() < fin:
-            if select.select([self.connection], [], [], .1)[0] and not self.connection.recv(1, socket.MSG_PEEK):
+            time.sleep(.1)
+            if self.headers["X-Conversation-Id"]:       # el de verdad sigue, para que el chat la retome
+                continue
+            if select.select([self.connection], [], [], 0)[0] and not self.connection.recv(1, socket.MSG_PEEK):
                 return anotar("se-fue")
         if not d.get("stream"):
             return self.dar(200, {"pc": PC, "pid": os.getpid()})
@@ -938,7 +942,7 @@ class Pedido(BaseHTTPRequestHandler):
         pass
 
 class Servidor(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
-    daemon_threads = True
+    daemon_threads, request_queue_size = True, 512
 
 anotar("arranca")
 Servidor(dato("--host"), Pedido).serve_forever()
@@ -954,19 +958,20 @@ def empaquetar_llama():
         t.addfile(ficha, io.BytesIO(LLAMA_FALSO.encode()))
     (TMP / "enjambre-ia").write_text(
         "#!/usr/bin/env python3\nimport os, sys\nsys.dont_write_bytecode = True\nsys.path.insert(0, %r)\n"
-        "from enjambre import cli, ia\nia.URL = os.environ.get('LLAMA', 'file://%s')\nia.SUMA = %r\nsys.exit(cli.main())\n"
+        "from enjambre import cli, ia\nia.URL = os.environ.get('LLAMA', 'file://%s')\nia.SUMA = %r\nia.ARRANCA = 8\nsys.exit(cli.main())\n"
         % (str(RAIZ), TMP / "llama.tar.gz", hashlib.sha256((TMP / "llama.tar.gz").read_bytes()).hexdigest()))
     (TMP / "enjambre-ia").chmod(0o755)
 
 
 class CasoIA(Caso):
-    """Con HOME propio: lo de esta PC también es simulado."""
+    """Con HOME propio: lo de esta PC también es simulado. Y con los 1024 archivos de cualquier terminal."""
 
     def __init__(self, nombre, **k):
         super().__init__("ia-" + nombre, **{"pcs": "fg", **k})
         self.programa, self.prendido, self.nombre = TMP / "enjambre-ia", None, nombre
-        self.env["HOME"] = str(self.dir / "casa")
-        (self.dir / "casa").mkdir()
+        self.casa = self.dir / "casa, ñ"
+        self.env["HOME"] = str(self.casa)
+        self.casa.mkdir()
         self.modelo = self.dir / (nombre + ".gguf")
         self.modelo.write_bytes(b"GGUF" + os.urandom(3000))
         with socket.socket() as s:
@@ -975,7 +980,8 @@ class CasoIA(Caso):
 
     def prender(self, *args, listas=None):
         with open(self.dir / "dicho", "wb") as f:
-            self.prendido = subprocess.Popen([str(self.programa), "ia", *(args or [str(self.modelo)]), "--puerto", str(self.puerto),
+            self.prendido = subprocess.Popen(["bash", "-c", 'ulimit -Sn 1024; exec "$@"', "x", str(self.programa), "ia",
+                                              *(args or [str(self.modelo)]), "--puerto", str(self.puerto),
                                               "--cpus", "1", "--memoria", "100M"], cwd=self.p, env=self.env,
                                              stdin=subprocess.DEVNULL, stdout=f, stderr=f)
         for pc in listas or []:
@@ -1053,10 +1059,30 @@ def t_ia_de_a_tramos_y_cliente_que_se_va():
         primero = r.read1()
         assert b"data: 0" in primero and b"[DONE]" not in primero, primero
         igual((primero + r.read()).count(b"data: "), 21)
-        h.request("POST", "/v1/chat/completions", json.dumps(charla("y", piensa=30)))
+        h.request("POST", "/v1/chat/completions", json.dumps(charla("y", piensa=30)), {"X-Conversation-Id": "la-del-chat"})
         hasta(lambda: len(c.notas("f", "pedido") + c.notas("g", "pedido")) == 2, que="que llegue")
         h.close()
         hasta(lambda: c.notas("f", "se-fue") + c.notas("g", "se-fue"), 10, "que allá se enteren de que no hay nadie")
+
+
+MIL = """import http.client, json, resource, sys
+from concurrent.futures import ThreadPoolExecutor
+resource.setrlimit(resource.RLIMIT_NOFILE, (resource.getrlimit(resource.RLIMIT_NOFILE)[1],) * 2)
+def pedir(i):
+    h = http.client.HTTPConnection("127.0.0.1", int(sys.argv[1]), timeout=300)
+    h.request("POST", "/v1/chat/completions", json.dumps({"messages": [{"role": "user", "content": "n%d" % i}], "piensa": 1}))
+    r = h.getresponse()
+    return "%d %s" % (r.status, "" if r.status == 200 else r.read())
+with ThreadPoolExecutor(1000) as g:
+    print(*sorted(set(g.map(pedir, range(1000)))))"""
+
+
+def t_ia_mil_a_la_vez():
+    """Más que los archivos que puede abrir una terminal, y que el sshd de la otra PC."""
+    with ia("mil", pcs="f") as c:
+        c.prender(listas=["sim-f"])
+        igual(sh(sys.executable, "-c", MIL, str(c.puerto)), "200")
+        igual((c.dicho().count("listo"), len(c.notas("f", "pedido"))), (1, 1000))
 
 
 def t_ia_corte_antes_de_contestar():
@@ -1141,6 +1167,65 @@ def t_ia_no_queda_nada_prendido():
         hasta(lambda: not any(c.quedan()), 30, "que se apague todo con kill -9")
 
 
+def t_ia_matan_copiando():
+    with ia("copiando", pcs="f", redes={"f": Wifi("f", mbs=1)}) as c:
+        c.modelo.write_bytes(b"GGUF" + os.urandom(40 << 20))
+        c.prender()
+        hasta(lambda: "copio el modelo" in c.dicho() and "rsync" in c.quedan()[2], que="que empiece a copiar")
+        c.prendido.kill()
+        hasta(lambda: "rsync" not in c.quedan()[2], 5, "que deje de copiar")
+
+
+def t_ia_cancelada_desde_otra_terminal():
+    with ia("cancelada") as c:
+        c.prender(listas=["sim-f", "sim-g"])
+        c("cancelar", "1")
+        hasta(lambda: "la cancelaste con «enjambre cancelar 1»" in c.dicho(), 20, "que lo diga")
+        igual(c.pedir(charla("x"))[0], 200)
+        c("cancelar", "2")
+        igual(c.prendido.wait(30), 0)
+        assert "no quedó ninguna PC" in c.dicho(), c.dicho()
+
+
+def t_ia_sin_tunel():
+    """Entrar a la PC se puede, pero su sshd no deja pasar el túnel."""
+    clave = TMP / "sin-tunel"
+    sh("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(clave))
+    en_pc("f", "echo 'no-port-forwarding %s' >> ~/.ssh/authorized_keys" % (TMP / "sin-tunel.pub").read_text().strip())
+    with ia("prohibido", pcs="f", ssh_extra="Host sim-f\n IdentityFile %s\n" % clave) as c:
+        c.prender()
+        hasta(lambda: "AllowStreamLocalForwarding" in c.dicho(), 60, "que lo explique")
+        time.sleep(3)
+        igual(c.dicho().count("sshd_config"), 1)
+
+
+def t_ia_una_placa_para_dos():
+    with ia("placa", pcs="", local=True) as c, ia("segundo", pcs="", local=True) as otro:
+        otro.env = c.env
+        (c.dir / "nvidia-smi").write_text("#!/bin/sh\n[ ! -e '%s/lenta' ] || sleep 6\necho 'Placa, 24000, 23000, 0'\n" % c.dir)
+        (c.dir / "nvidia-smi").chmod(0o755)
+        vulkan = c.dir / "libvulkan.so.1"
+        vulkan.write_text("no es una biblioteca")
+        c.env.update(PATH="%s:%s" % (c.dir, c.env["PATH"]), LD_LIBRARY_PATH=str(c.dir))
+        c.prender(listas=["aca"])
+        assert "aca: va sin la placa" in c.dicho() and "libvulkan1" in c.dicho(), c.dicho()
+        otro.prender(listas=["aca"])            # ninguno usa la placa: entran los dos
+        for x in (c, otro):
+            x.prendido.send_signal(signal.SIGINT)
+            x.prendido.wait(20)
+        shutil.copy(re.search(r"=> (\S*/libz\S+)", sh("ldd", shutil.which("ssh"))).group(1), vulkan)      # una cualquiera
+        c.prender(listas=["aca"])
+        assert "sin la placa" not in c.dicho(), c.dicho()
+        otro.prender()
+        hasta(lambda: "aca: la placa la está usando la tarea 3 (ia placa)" in otro.dicho(), 30, "que diga quién la usa")
+        (c.dir / "lenta").touch()
+        hasta(lambda: "nvidia-smi" in otro.dicho() or otro.prendido.poll() is not None, 60, "que nvidia-smi no conteste")
+        (c.dir / "lenta").unlink()
+        c.prendido.send_signal(signal.SIGINT)
+        hasta(lambda: "aca: listo" in otro.dicho() or otro.prendido.poll() is not None, 60, "que le toque")
+        igual(otro.pedir(charla("x"))[0], 200, otro.dicho())
+
+
 def t_ia_en_esta_pc():
     with ia("aca", pcs="", local=True) as c:
         c.prender(listas=["aca"])
@@ -1150,6 +1235,10 @@ def t_ia_en_esta_pc():
 
 
 AJENO = """import socket, sys, time
+# Manda el pedido y cierra: figura como de root.
+for _ in range(10):
+    s = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
+    s.sendall(b"POST /v1/chat/completions HTTP/1.1\\r\\nHost: localhost\\r\\nContent-Length: 15\\r\\n\\r\\n{\\"messages\\": 0}"); s.close()
 def pedir(puerto, desde=0):
     s = socket.socket()
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -1183,10 +1272,14 @@ def t_ia_quien_entra():
             o = sh("docker", "run", "--rm", "--name", MARCA + "-ajeno", "--network", "host", "-u", "54321", "enjambre-pc",
                    "python3", "-c", AJENO, str(c.puerto), str(otro.getsockname()[1]))
         igual(o.split(), ["403", "403"], "entró otro usuario")
+        time.sleep(1)
+        igual(len(c.notas("f", "pedido")), 3, "le llegó lo de otro usuario")
 
 
 def t_ia_modelo_que_ya_esta_alla():
-    with ia("alla") as c:
+    """Y un LocalForward de ~/.ssh/config que no se puede abrir no molesta."""
+    ocupado = socket.create_server(("127.0.0.1", 0))
+    with ocupado, ia("alla", ssh_extra="Host sim-f\n LocalForward 127.0.0.1:%d localhost:80\n" % ocupado.getsockname()[1]) as c:
         c.modelo.unlink()
         en_pc("f", "head -c 5000 /dev/urandom | cat <(printf GGUF) - > ~/alla.gguf")
         c.prender("sim-f:~/alla.gguf", listas=["sim-f"])
@@ -1232,7 +1325,7 @@ def t_ia_no_entra():
 def t_ia_programa_cambiado():
     """Usa la PC a: deja su ~/.enjambre/ia rota a propósito."""
     with ia("suma", pcs="a") as c:
-        aca, bueno = c.dir / "casa/.enjambre/ia", (TMP / "llama.tar.gz").read_bytes()
+        aca, bueno = c.casa / ".enjambre/ia", (TMP / "llama.tar.gz").read_bytes()
         archivo = aca / "llama-b13368-bin-ubuntu-vulkan-x64.tar.gz"
         (c.dir / "otro.tar.gz").write_bytes(bueno[:-1] + b"x")
         c.env["LLAMA"] = "file://%s" % (c.dir / "otro.tar.gz")
@@ -1260,7 +1353,7 @@ def t_ia_programa_cambiado():
         c.prendido.wait(20)
         en_pc("a", "echo mio > ~/mio.gguf")
         cod, o, e = c("limpiar", "--ia")
-        assert cod == 0 and "sim-a: borrados" in o, (cod, o, e)
+        assert cod == 0 and "sim-a: borrados" in o and "En esta PC hay" in o, (cod, o, e)
         igual(en_pc("a", "ls -d ~/.enjambre/ia; cat ~/mio.gguf"), "mio")
 
 

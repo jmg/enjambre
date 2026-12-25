@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import resource
 import shlex
 import subprocess
 import threading
@@ -32,6 +33,7 @@ ALLA = ".enjambre/ia"
 CODIGO = Path(modelos.__file__).read_bytes()
 ADEMAS = 3072           # MB que usa aparte del modelo: contexto, cálculo y caché
 LARGO_SOCKET = 107      # lo más que acepta Linux
+ARRANCA = 60            # s que puede tardar llama-server en abrir su socket, que es lo primero que hace
 OPCIONES = "-c 16384 -np 2 --kv-unified --cache-ram 1024 --load-mode none --offline"
 PAQUETES = {"libgomp.so.1": "libgomp1", "libssl.so.3": "libssl3", "libcrypto.so.3": "libssl3", "libstdc++.so.6": "libstdc++6"}
 
@@ -44,8 +46,6 @@ if [ ! -x %(dir)s/llama-server ]; then
 fi
 falta=$(ldd %(dir)s/llama-server %(dir)s/libggml-cpu-x64.so 2>&1 | grep 'not found' | sort -u)
 [ -z "$falta" ] || { echo "$falta" | sed 's/^/ia: falta /'; exit 66; }
-[ %(gpu)d = 0 ] || ! ldd %(dir)s/libggml-vulkan.so 2>&1 | grep -q 'libvulkan.*not found' ||
-  echo 'ia: va sin la placa, porque falta un programa: sudo apt install libvulkan1'
 exec %(dir)s/llama-server %(argumentos)s"""
 
 
@@ -117,8 +117,8 @@ def _revisado(d):
             raise ValueError
         return {"nombre": str(m["nombre"]), "ruta": str(m["ruta"]), "bytes": int(m["bytes"]), "huella": str(m["huella"])}
     pedido = d["pedido"]
-    return {**{k: str(d[k]) for k in ("casa", "arquitectura", "libc")}, "modelos": [ficha(m) for m in d["modelos"]],
-            "sin_permiso": [str(x) for x in d["sin_permiso"]],
+    return {**{k: str(d[k]) for k in ("casa", "arquitectura", "libc")}, "vulkan": bool(d["vulkan"]),
+            "modelos": [ficha(m) for m in d["modelos"]], "sin_permiso": [str(x) for x in d["sin_permiso"]],
             "pedido": pedido and ({"error": str(pedido["error"])} if "error" in pedido else ficha(pedido))}
 
 
@@ -203,6 +203,8 @@ def por_que_no(pc, medida, d, modelo, pide):
                                               " y %s de placa" % gigas(placa * 1048576) if placa else ""))
     if pc.nombre not in modelo["donde"] and modelo["bytes"] / 1048576 + 500 > medida["disco_libre"]:
         return "no hay lugar en el disco para copiar el modelo (%s)" % gigas(modelo["bytes"])
+    if medida["disco_libre"] < 150:
+        return "no hay lugar en el disco para llama.cpp: quedan %d MB y hacen falta 150" % medida["disco_libre"]
     return None
 
 
@@ -290,17 +292,31 @@ class Servidor(Ejecutor):
         else:
             t["opciones"]["puertos"] = [[self.replica.ruta, alla]]
         t["comando"] = PRENDER % {
-            "alla": ALLA, "dir": PROGRAMA, "suma": SUMA, "archivo": ARCHIVO, "gpu": t["gpu"],
-            "argumentos": shlex.join(["-m", modelo, "--host", alla, *self.argumentos])}
+            "alla": ALLA, "dir": PROGRAMA, "suma": SUMA, "archivo": ARCHIVO,
+            # ./ y no la ruta entera: llama-server la corta en las comas.
+            "argumentos": shlex.join(["-m", modelo, "--host", "./" + nombre, *self.argumentos])}
         return super()._intento(pc, t)
 
     def _tunel(self, pc, puertos):
-        """Con cat en lugar de -N: si a enjambre lo matan, el túnel se cierra solo."""
+        """Con cat en lugar de -N: si a enjambre lo matan, el túnel se cierra solo. ExitOnForwardFailure=no: puede
+        fallar un LocalForward de ~/.ssh/config, que no tiene nada que ver."""
         (aca, alla), = puertos
-        return subprocess.Popen(
-            red.ssh(pc, tunel=True) + ["-o", "ExitOnForwardFailure=yes", "-o", "StreamLocalBindUnlink=yes",
-                                       "-L", "%s:%s" % (aca, alla), pc.ssh, "exec cat >/dev/null"],
-            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        p = subprocess.Popen(
+            red.ssh(pc, tunel=True) + ["-o", "ExitOnForwardFailure=no", "-o", "StreamLocalBindUnlink=yes",
+                                       "-o", "LogLevel=INFO", "-L", "%s:%s" % (aca, alla), pc.ssh, "exec cat >/dev/null"],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True)
+        threading.Thread(target=self._oir, args=(p.stderr,), daemon=True).start()
+        return p
+
+    def _oir(self, quejas):
+        """Hasta que llama-server arranca es normal que no se pueda entrar. sshd dice lo mismo si lo tiene prohibido."""
+        desde = time.monotonic()
+        for x in quejas:
+            if b"open failed" in x and desde and time.monotonic() - desde > ARRANCA:
+                self.avisar("el modelo está prendido, pero no llego a él por SSH. En /etc/ssh/sshd_config de esa PC tienen "
+                            "que estar en yes AllowTcpForwarding y AllowStreamLocalForwarding. Después, sudo systemctl "
+                            "reload ssh y de nuevo este comando")
+                desde = None
 
 
 def explicar(falta):
@@ -356,6 +372,9 @@ def servir(texto, nombres, puerto, cpus, memoria, extra):
     van = []
     for pc in activas:
         if pc.nombre in quiere:
+            if pc.nombre in hallado and medidas[pc.nombre]["gpus"] and not hallado[pc.nombre]["vulkan"]:
+                avisar("%s: va sin la placa, porque falta un programa: sudo apt install libvulkan1" % pc.nombre)
+                medidas[pc.nombre]["gpus"] = []
             motivo = "no contesta: %s" % errores[pc.nombre] if pc.nombre in errores else \
                 por_que_no(pc, medidas[pc.nombre], hallado[pc.nombre], modelo, pide)
             if motivo:
@@ -381,6 +400,8 @@ def servir(texto, nombres, puerto, cpus, memoria, extra):
         raise Error("No puedo usar el puerto %d de esta PC (%s). Con otro: --puerto %d" % (
             puerto, "ya está en uso" if e.errno == errno.EADDRINUSE else e.strerror, puerto + 1))
     programa()
+    _, tope = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (tope, tope))        # cada pedido usa dos, y lo común es poder 1024
     threading.Thread(target=rep.serve_forever, daemon=True).start()
     cancelar = threading.Event()
     al_cortar(cancelar)
@@ -390,6 +411,10 @@ def servir(texto, nombres, puerto, cpus, memoria, extra):
 
     def una(pc):
         m = medidas[pc.nombre]
+        ocupan = [f for f in base.lista(vivas=True) if f["gpu"] and f["pc"] == pc.nombre]
+        if ocupan and len(ocupan) >= len(m["gpus"]) > 0:
+            avisar("%s: la placa la está usando la tarea %d (%s). Este modelo se prende cuando termine. Para usar otra PC: --en"
+                   % (pc.nombre, ocupan[0]["id"], ocupan[0]["comando"][:60]))
         hilos = min(cpus, reparto.capacidad(pc, m, [])["cpus"])
         id_ = base.crear("ia " + alias, proy, cpus=hilos, memoria=memoria_que_pide(pide, pc, m), gpu=bool(m["gpus"]),
                          opciones={"en": pc.nombre, "sin_copiar": True, "reintentos": 1 << 30})
@@ -398,6 +423,8 @@ def servir(texto, nombres, puerto, cpus, memoria, extra):
         def decir(que):
             if que.startswith("corriendo en"):
                 que = "cargando el modelo"
+            if que == "cancelada" and not cancelar.is_set():
+                que = "la cancelaste con «enjambre cancelar %d»" % id_
             if que not in ("cancelada", "vuelve a la cola"):
                 avisar(que if re.search(r"\b%s\b" % re.escape(pc.nombre), que) else "%s: %s" % (pc.nombre, que))
         s = Servidor(id_, proy, copias, replica, hallado[pc.nombre]["casa"],
@@ -422,7 +449,10 @@ def servir(texto, nombres, puerto, cpus, memoria, extra):
         for h in hilos:
             while h.is_alive():
                 h.join(0.2)
-        return 0 if cancelar.is_set() or all(c in (0, 130) for c in codigos) else 1
+        if cancelar.is_set():
+            return 0
+        avisar("no quedó ninguna PC con el modelo")
+        return 0 if len(codigos) == len(van) and all(c in (0, 130) for c in codigos) else 1
     finally:
         cancelar.set()
         rep.shutdown()
@@ -467,3 +497,5 @@ def limpiar():
                                   "borrados %s" % gigas(int(d["bytes"])) if d.get("bytes") else "no había nada de IA"))
             except red.Perdida as e:
                 print("%s: no contesta (%s)" % (pc.nombre, e))
+    if modelos.ocupa():
+        print("En esta PC hay %s en %s. Si no te hace falta, borrá esa carpeta." % (gigas(modelos.ocupa()), CARPETA))

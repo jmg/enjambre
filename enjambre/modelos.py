@@ -3,6 +3,7 @@
   modelos  lee de stdin una ruta en JSON (o null) y contesta qué modelos hay, y cómo es esa PC.
   borrar   saca lo que copió «enjambre ia». De Ollama solo se leen archivos: ni se le habla ni se le escribe.
 """
+import ctypes
 import glob
 import hashlib
 import json
@@ -58,6 +59,13 @@ def de_ollama(carpeta):
             yield "%s:%s" % ("/".join(partes), etiqueta), os.path.join(carpeta, "blobs", capa.replace(":", "-"))
 
 
+def hay_vulkan():
+    try:
+        return bool(ctypes.CDLL("libvulkan.so.1"))
+    except OSError:
+        return False
+
+
 def buscar(ruta):
     halladas, sin_permiso = [], set()
     for carpeta in carpetas_de_ollama():
@@ -88,7 +96,7 @@ def buscar(ruta):
         except ValueError as e:
             pedido = {"error": str(e)}
     return {"casa": os.path.expanduser("~"), "arquitectura": os.uname().machine, "libc": os.confstr("CS_GNU_LIBC_VERSION"),
-            "modelos": modelos, "sin_permiso": sorted(sin_permiso), "pedido": pedido}
+            "vulkan": hay_vulkan(), "modelos": modelos, "sin_permiso": sorted(sin_permiso), "pedido": pedido}
 
 
 def prendidos():
@@ -110,12 +118,16 @@ def prendidos():
     return vivos
 
 
+def ocupa():
+    return sum(os.lstat(os.path.join(d, a)).st_size for d, _, archivos in os.walk(CARPETA) for a in archivos)
+
+
 def borrar():
     if prendidos():
         return {"prendidos": True}
-    ocupa = sum(os.lstat(os.path.join(d, a)).st_size for d, _, archivos in os.walk(CARPETA) for a in archivos)
+    bytes_ = ocupa()
     shutil.rmtree(CARPETA, ignore_errors=True)
-    return {"prendidos": False, "bytes": ocupa}
+    return {"prendidos": False, "bytes": bytes_}
 
 
 if __name__ == "agente":
