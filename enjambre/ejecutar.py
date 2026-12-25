@@ -166,7 +166,7 @@ class Ejecutor:
 
     def _copiar_ya(self, pc, t, c):
         solas = base.hubo_cortes(pc.tolerancia + 30) and base.huerfanas(
-            pc.nombre, red.medidas([pc], fresca=0)[0].get(pc.nombre))
+            red.medidas([pc], fresca=0)[0].get(pc.nombre))
         if solas:
             self.avisar("corto en %s lo que quedó de una tarea anterior" % pc.nombre)
             red.cortar_alla(pc, solas)

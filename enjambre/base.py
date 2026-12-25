@@ -128,7 +128,8 @@ def limpiar_muertas(con):
                         (ahora, "se cortó el enjambre que la manejaba", d["dueno"], d["dueno_inicio"], ahora - 30))
     for f in con.execute("SELECT * FROM copias").fetchall():
         if inicio_de(f["dueno"]) != f["dueno_inicio"]:
-            con.execute("DELETE FROM copias WHERE pc=? AND clave=? AND n=?", (f["pc"], f["clave"], f["n"]))
+            con.execute("DELETE FROM copias WHERE pc=? AND clave=? AND n=? AND dueno=? AND dueno_inicio=?",
+                        (f["pc"], f["clave"], f["n"], f["dueno"], f["dueno_inicio"]))
 
 
 def pedido(f):
@@ -184,14 +185,14 @@ def hubo_cortes(segundos):
             "OR (intentos > 1 AND (termino IS NULL OR termino > ?))", (time.time() - segundos,) * 2).fetchone())
 
 
-def huerfanas(pc, medida):
-    """Tareas de esta cola que siguen corriendo en esa PC sin que nadie las espere, porque
+def huerfanas(medida):
+    """Tareas de esta cola que siguen corriendo en la PC de esa medida sin que nadie las espere, porque
     se cancelaron o se dieron por perdidas durante un corte."""
     salida = []
     with abrir() as con:
         for a in (medida or {}).get("activos", []):
             f = con.execute("SELECT * FROM tareas WHERE uid=?", (a["uid"].split("-")[0],)).fetchone()
-            if f and not (f["estado"] in ACTIVAS and f["pc"] == pc and a["uid"] in (uid_alla(f), uid_alla(f, True))):
+            if f and not (f["estado"] in ACTIVAS and a["uid"] in (uid_alla(f), uid_alla(f, True))):
                 salida.append(a["uid"])
     return salida
 

@@ -244,7 +244,7 @@ class Cola(unittest.TestCase):
                 r = base.reservas(con, {"a": medida_})["a"]
             self.assertEqual(sorted(x["uid"] for x in r),
                              sorted([uids["corriendo"].split("-")[0], uids["cancelada"], "ajena-1"]))
-            self.assertEqual(base.huerfanas("a", medida_), [uids["lista"], uids["fallo"], uids["cancelada"]])
+            self.assertEqual(base.huerfanas(medida_), [uids["lista"], uids["fallo"], uids["cancelada"]])
             self.assertTrue(base.hubo_cortes(60))
 
 
@@ -363,6 +363,7 @@ class ColaCargada(unittest.TestCase):
         with base.abrir() as con:
             self.assertEqual(len(base.reservas(con, {"a": medida_})["a"]), 1)
             self.assertEqual(len(base.reservas(con, {"notebook": medida_})["notebook"]), 1)
+        self.assertEqual(base.huerfanas(medida_), [], "no hay que cortarla")
 
     def esperar(self, medida_, id_=None):
         """Un esperar_lugar() de verdad en otro hilo, con esa medida."""
