@@ -49,8 +49,8 @@ PCs; después viajan solo los cambios.
 Los programas que usa cada tarea (Node, Blender, ffmpeg) tienen que estar en todas las PCs, también en la tuya. Para
 Python, además, `python3-venv`. `enjambre pc probar PC` muestra varios. Si a una le falta algo: `enjambre pc pausar PC`.
 
-**Repartir los tests.** Reconoce Vitest, Jest, Playwright, `node --test`, pytest y Go. Los demás corren enteros en la
-PC más libre.
+**Repartir los tests.** Reconoce Vitest, Jest 28 o más nuevo, Playwright, `node --test`, pytest y Go. Los demás corren
+enteros en la PC más libre.
 
 ```bash
 enjambre tests
@@ -213,7 +213,7 @@ Opciones de las tareas:
 |---|---|
 | `--en PC` | Solo en esa PC |
 | `--cpus 4`, `--memoria 4G`, `--gpu` | Lo que reserva. Sirve para no saturar la PC; no es un tope. La GPU, solo NVIDIA |
-| `--traer RUTA` | Trae ese archivo o carpeta al terminar; acepta comodines. Nunca pisa lo que acá es más nuevo ni toca `.git` o algo fuera del proyecto. Con `.` o una carpeta no vienen los `.env` ni `node_modules` o `.venv` |
+| `--traer RUTA` | Trae ese archivo o carpeta al terminar; acepta comodines. Nunca pisa lo que acá es más nuevo ni toca `.git` o algo fuera del proyecto. Con `.` o una carpeta no vienen `.env`, `node_modules`, `.venv`, `.next` y similares: para traer uno, nombralo. Una carpeta que git ignora, como `dist`, viene entera |
 | `--limite 10m` | La corta si se pasa |
 | `--prioridad 5` | Más alto, antes |
 | `--una-vez` | No repetirla si se pierde la PC |
@@ -228,16 +228,18 @@ El proyecto va a `~/enjambre-copias/` de la otra PC, en una carpeta que solo lee
 proyectos que esa PC ya tenga. En la PC propia, corre en la carpeta de siempre.
 
 **Las dependencias se instalan una vez en cada una de las otras PCs**, y de nuevo si cambian o si cambia la versión de
-Python o de Node. Reconoce npm, yarn, pnpm, `requirements*.txt` y `pyproject.toml`. Con uv, Poetry u otra cosa, usá
-`preparar`. Si en una PC no se pueden instalar, la tarea va a otra. En la tuya no instala nada: el proyecto ya tiene que
-andar ahí.
+Python o de Node. Reconoce npm, yarn, pnpm, Composer, `requirements.txt` (también `-dev` y `-test`) y `pyproject.toml`.
+Con uv, Poetry u otra cosa, usá `preparar`. Si en una PC no se pueden instalar, la tarea va a otra. En la tuya no instala
+nada: el proyecto ya tiene que andar ahí.
 
 Si al instalar se genera algo a partir de tu código, como un `dist`, se instala de nuevo cada vez que cambia el
 proyecto, para no probar con lo viejo. Si eso tarda, dejá en `preparar` solo las dependencias y poné la compilación en
-el comando: `"npm run build && npm test"`.
+el comando: `"npm run build && npm test"`. Hacé lo mismo si ese `dist` ya está en tu PC, porque se copia y vale el tuyo, o
+si está en `excluir`, porque ahí no se mira.
 
 **No se copian** `node_modules`, los entornos virtuales de Python, `.git` ni los `.env` (sí `.env.example` y
-`.env.test`). Otros archivos con claves, como un `.pem`, sí se copian si están en el proyecto: sumalos a `excluir`.
+`.env.test`). Tampoco las cachés ni lo que se vuelve a compilar, como `.next`, `.nuxt` o el `target` de Rust. Otros archivos
+con claves, como un `.pem`, sí se copian si están en el proyecto: sumalos a `excluir`.
 
 ## Ajustar
 
@@ -288,6 +290,7 @@ Por PC, en `~/.config/enjambre/config.ini`:
 | Qué pasa | Qué hacer |
 |---|---|
 | `Permission denied` o `Host key verification failed` | Tiene que entrar sin preguntar nada: `ssh-copy-id PC` y `ssh PC true`. Si tu clave tiene contraseña: `ssh-add` |
+| Una PC prendida figura «no contesta» | `enjambre pc probar PC` dice por qué, y si contesta la vuelve a sumar |
 | `command not found` en algunas partes | A esa PC le falta el programa. Instalalo, o `enjambre pc pausar PC` |
 | No encuentra un programa que en esa PC está | Lo carga tu `.bashrc`, que por SSH no se lee entero. Cargalo con `antes`. Con nvm no hace falta |
 | Algo falla allá y acá no | Suele ser que no se copian `.env` ni `.git`. `incluir = .env, .git` |

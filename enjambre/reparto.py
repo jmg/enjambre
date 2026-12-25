@@ -72,9 +72,13 @@ def guardable(tarea, pc, medida, reservas):
     """¿Entraría cuando terminen las de enjambre? Si lo que falta lo ocupa otro programa o una
     hermana, guardarle la PC no la ayuda y deja esperando a todas las demás."""
     fijas = [r for r in reservas if r.get("sin_fin")]       # un modelo de IA queda hasta que lo cierran
-    vacia = {**medida, "disponible": medida["disponible"] + sum(r.get("usada", 0) for r in reservas if r not in fijas)}
-    if any(r.get("gpu") for r in reservas) and not any(r.get("gpu") for r in fijas):
-        vacia["gpus"] = [{**g, "libre": g["memoria"]} for g in medida["gpus"]]
+    # De la medida y no de `reservas`: el lugar de una que terminó recién todavía figura ocupado, y se colaría otra.
+    otras = [a for a in medida.get("activos", []) if not a.get("sin_fin")]
+    vacia = {**medida, "disponible": medida["disponible"] + sum(a["usada"] for a in otras)}
+    if any(a["gpu"] for a in otras):            # no se sabe qué placa usa cada una: por las dudas, los modelos las más grandes
+        placas = sorted(medida["gpus"], key=lambda g: g["memoria"])
+        n = max(0, len(placas) - sum(bool(r.get("gpu")) for r in fijas))
+        vacia["gpus"] = [{**g, "libre": g["memoria"]} for g in placas[:n]] + placas[n:]
     return not hermana(tarea, reservas) and cabe(tarea, capacidad(pc, vacia, fijas))
 
 

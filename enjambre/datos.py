@@ -212,7 +212,7 @@ def compartir(nombre, ruta, solo_leer=False):
     if ruta != ruta.strip():
         raise Error("El nombre de esa carpeta termina en espacio, y así no la puedo anotar. Cambiáselo en %s." % nombre)
     marca = _alla(replace(pc, datos=ruta), nueva)[0]
-    antes = [p for p in config.pcs(todas=True) if p.datos_id and (p.nombre, p.datos) != (nombre, ruta)]
+    antes = [p for p in config.pcs(todas=True) if p.datos_id and (p.nombre, p.datos, p.datos_solo_leer) != (nombre, ruta, solo_leer)]
     config.poner_datos(nombre, ruta, marca, solo_leer)
     try:
         return marca == nueva, montar()

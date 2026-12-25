@@ -350,7 +350,7 @@ def correr():
             if datos:
                 mandar(datos)
                 continue
-            vivo = viva(carpeta)
+            vivo = anotada = viva(carpeta)
             if vivo is None:
                 vivo = time.monotonic() < limite and not os.path.exists(lleno)      # todavía está arrancando
             if not vivo and not os.path.exists(marca_fin(carpeta, os.fstat(archivo.fileno()).st_size)):
@@ -360,6 +360,8 @@ def correr():
                     shutil.rmtree(carpeta, ignore_errors=True)
                     return codigo
                 archivo.seek(-1, 1)
+            elif anotada is not None and os.fstat(archivo.fileno()).st_size < archivo.tell():
+                return 0        # ya mandó un pedazo de trama que se sacó: al volver a entrar sigue desde la última entera
             time.sleep(0.05)
     except (OSError, ValueError):
         pass
@@ -468,7 +470,7 @@ def manejar(tarea, donde):
     escribir(ficha, json.dumps({
         "uid": tarea["uid"], "pid": os.getpid(), "inicio": inicio_de(os.getpid()), "cpus": tarea.get("cpus", 1),
         "memoria": tarea.get("memoria", 0), "gpu": bool(tarea.get("gpu")), "desde": time.time(),
-        "quien": tarea.get("quien", ""), "nombre": tarea.get("nombre", "")}))
+        "quien": tarea.get("quien", ""), "nombre": tarea.get("nombre", ""), "sin_fin": bool(tarea.get("sin_fin"))}))
 
     def terminar(codigo, motivo, pico=0):
         salida.json(b"f", {"codigo": codigo, "motivo": motivo, "pico": pico,

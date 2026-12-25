@@ -172,7 +172,7 @@ def reservas(con, medidas):
             if propias.get(uid) != nombre and not terminada(uid):
                 salida.setdefault(nombre, []).append(
                     {"uid": a["uid"], "cpus": a["cpus"], "memoria": a["memoria"], "gpu": a["gpu"],
-                     "usada": a.get("usada", 0)})
+                     "usada": a.get("usada", 0), "sin_fin": a.get("sin_fin")})
     return salida
 
 

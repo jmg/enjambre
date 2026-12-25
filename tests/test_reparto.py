@@ -7,6 +7,7 @@ import os
 import resource
 import socketserver
 import re
+import shlex
 import sqlite3
 import shutil
 import signal
@@ -183,6 +184,15 @@ class Datos(unittest.TestCase):
             self.assertRaises(red.Perdida, datos._revisado, texto)
         self.assertRaises(OSError, datos._revisado, '[2, "no"]')
 
+    def test_si_no_se_puede_compartir_queda_la_que_habia(self):
+        config.poner_datos("b", "/d", "0" * 32, False)
+        antes = (self.d / "config.ini").read_text()
+        for que in (("b", "/d", True), ("a", "/otra", False)):
+            with mock.patch.object(datos, "_alla", return_value=("0" * 32, 1, 1)), mock.patch.object(
+                    datos, "montar", side_effect=Error("en uso")), self.assertRaises(Error):
+                datos.compartir(*que)
+            self.assertEqual((self.d / "config.ini").read_text(), antes, que)
+
     def test_dos_ordenes_cambian_la_configuracion(self):
         hilos = [threading.Thread(target=config.agregar_pc, args=("n%d" % i, "n%d" % i)) for i in range(20)]
         for h in hilos:
@@ -191,6 +201,33 @@ class Datos(unittest.TestCase):
             h.join()
         self.assertEqual(len([x for x in config._leer().sections() if x.startswith("pc n")]), 20)
         self.assertEqual([x for x in os.listdir(str(self.d)) if "config" in x], ["config.ini"])
+
+    def test_configuracion_que_es_un_enlace(self):
+        """Como los de dotfiles: se cambia el archivo de verdad, y el enlace queda."""
+        (self.d / "mios").mkdir()
+        (self.d / "config.ini").rename(self.d / "mios/enjambre.ini")
+        (self.d / "config.ini").symlink_to("mios/enjambre.ini")
+        config.agregar_pc("c", "c")
+        self.assertTrue((self.d / "config.ini").is_symlink())
+        self.assertIn("[pc c]", (self.d / "mios/enjambre.ini").read_text())
+
+    def test_configuracion_que_no_se_puede_leer(self):
+        """No es lo mismo que vacía: agregar una PC borraba las demás."""
+        antes = (self.d / "config.ini").read_text()
+        with mock.patch("builtins.open", side_effect=lambda f, *a, _abrir=open, **k: _abrir(f, *a, **k) if a[:1] == ("w",)
+                        else (_ for _ in ()).throw(PermissionError(13, "Permission denied"))):
+            self.assertRaises(Error, config.pcs)
+            self.assertRaises(Error, config.agregar_pc, "c", "c")
+        self.assertEqual((self.d / "config.ini").read_text(), antes)
+
+    def test_seccion_con_espacios_de_mas(self):
+        (self.d / "config.ini").write_text("[pc aca]\n[pc  torre]\nssh = torre\n")
+        self.assertRaises(Error, config.agregar_pc, "torre", "x")
+        with mock.patch("sys.stdout", io.StringIO()):
+            self.assertEqual(cli.main(["pc", "pausar", "torre"]), 0)
+        self.assertEqual([(p.nombre, p.ssh, p.activa) for p in config.pcs(True)], [("aca", "", True), ("torre", "torre", False)])
+        config.quitar_pc("torre")
+        self.assertEqual([p.nombre for p in config.pcs(True)], ["aca"])
 
     def test_orden_sshfs(self):
         orden = datos.orden_sshfs(PC("a", "ana@a", ["-o", "Ciphers=x,y"], tolerancia=60, datos="/mis datos"), "/p")
@@ -216,6 +253,9 @@ class Datos(unittest.TestCase):
             with self.assertRaises(Error) as e:
                 cli.comando_de(partes)
             self.assertIn("-- " + " ".join(partes), str(e.exception))
+            propuesta = shlex.split(re.search("enjambre (correr .*)", str(e.exception)).group(1))
+            self.assertNotEqual(propuesta[1:], partes)
+            cli.comando_de(cli.armar().parse_args(propuesta).comando)
             self.assertEqual(cli.comando_de(["--", *partes]), " ".join(partes))
         self.assertEqual(cli.comando_de(["./una.sh --datos"]), "./una.sh --datos")
         self.assertEqual(cli.comando_de(["npm", "test", "--", "--silent"]), "npm test -- --silent")
@@ -254,7 +294,11 @@ class Carpeta(unittest.TestCase):
                 ("vitest run", "vitest run --passWithNoTests --shard=1/2"),
                 ("vitest", "vitest run --passWithNoTests --shard=1/2"),
                 ("NODE_ENV=test vitest --config x.ts", "NODE_ENV=test vitest run --config x.ts --passWithNoTests --shard=1/2"),
+                ("vitest --watch false", "vitest run --passWithNoTests --shard=1/2"),
+                ("vitest dev -w --passWithNoTests=true --run", "vitest run --run --passWithNoTests --shard=1/2"),
+                ("pnpm -w exec vitest --config x.ts run", "pnpm -w exec vitest --config x.ts run --passWithNoTests --shard=1/2"),
                 ("jest --watchAll", "jest --passWithNoTests --shard=1/2"),
+                ("jest --watchAll false", "jest --passWithNoTests --shard=1/2"),
                 ("playwright test --reporter=list", "playwright test --reporter=list --pass-with-no-tests --shard=1/2"),
                 ("node --import tsx --test 'src/*.test.js'", "node --test-shard=1/2 --import tsx --test 'src/*.test.js'")):
             with self.subTest(script):
@@ -270,8 +314,8 @@ class Carpeta(unittest.TestCase):
             self.poner("a%d.test.js" % i)
         self.poner("package.json", json.dumps({"scripts": {"pretest": "x", "test": "vitest run"}}))
         self.assertEqual(partir.partes_de_tests(self.d, 2, ["-t", "a b"], 2)[1][1],
-                         "npm run pretest && vitest run --passWithNoTests --shard=2/2 -t 'a b'")
-        self.assertEqual(partir.partes_de_tests(self.d, 1, [], 1)[1], ["npm run pretest && vitest run"])
+                         "npm run pretest && echo '[enjambre] corriendo los tests' && vitest run --passWithNoTests --shard=2/2 -t 'a b'")
+        self.assertEqual(partir.partes_de_tests(self.d, 1, [], 1)[1], ["npm run pretest && echo '[enjambre] corriendo los tests' && vitest run"])
         self.poner("package.json", json.dumps({"scripts": {"test": "vitest run", "posttest": "x"}}))
         self.assertEqual(partir.partes_de_tests(self.d, 2, ["-t", "x"], 2)[1], ["npm test -- -t x"])
 
@@ -340,6 +384,9 @@ class Carpeta(unittest.TestCase):
         self.assertEqual((p.raiz, p.subcarpeta), (self.d / "p", "src"))
         with mock.patch.dict(os.environ, HOME=str(self.d)), self.assertRaises(Error):
             config.proyecto(self.d)
+        self.poner("c/.enjambre-datos")
+        self.assertRaises(Error, config.proyecto, self.d / "c")
+        self.assertEqual(config.proyecto(self.d / "c", copiar=False).raiz, self.d / "c")
         for i in range(5):
             (self.d / ("x%d/.git" % i)).mkdir(parents=True)
         with self.assertRaises(Error):
@@ -389,6 +436,7 @@ class Textos(unittest.TestCase):
 
 # Lo que el complemento usa de pytest, para probarlo sin tenerlo instalado.
 PYTEST = """import os, sys, types
+sys.modules.update({x: types for x in os.environ.get("CON", "").split()})
 from importlib import import_module
 from pathlib import Path
 from pytest import hookimpl
@@ -414,7 +462,7 @@ class Partes(unittest.TestCase):
 
     def pytest(self, partes, falta=()):
         """Corre cada parte como en la otra PC. `falta`: por parte, el archivo que esa PC no junta."""
-        self.poner("pytest/__init__.py", "hookimpl = lambda **k: lambda f: f")
+        self.poner("pytest/__init__.py", "hookimpl = lambda **k: lambda f: f\ndef UsageError(x): return SystemExit(4)")
         self.poner("pytest/__main__.py", PYTEST)
         nombre, comandos = partir.partes_de_tests(self.d, partes, ["-x"], 1)
         with tempfile.TemporaryDirectory() as tmp:
@@ -443,6 +491,15 @@ class Partes(unittest.TestCase):
         self.assertEqual((codigos, corrio[0]), ([0, 0], []))
         self.assertEqual(salida[0], partir.NINGUNO + "\n")
 
+    def test_pytest_depende_de_otro_archivo(self):
+        """Con depends() adentro del test no hay marca: quedaría salteado, y todo «bien»."""
+        self.poner("test_a.py")
+        for texto, codigo in (("depends(request, ['x'])\n@fixture(scope='session')", 0), ("depends(request,\n  ['test_a.py::x'], scope='session')", 4)):
+            self.poner("test_b.py", texto)
+            self.assertEqual(self.pytest(2)[0], [0, 0], texto)      # sin ese complemento, depends() es otra cosa
+            with mock.patch.dict(os.environ, CON="pytest_dependency"):
+                self.assertEqual(self.pytest(2)[0], [codigo] * 2, texto)
+
     def test_pytest_por_su_configuracion(self):
         self.poner("app/tests.py")
         self.assertRaises(Error, partir.detectar_tests, self.d)
@@ -457,6 +514,18 @@ class Partes(unittest.TestCase):
             cargas[sum(c < partir.huella(semilla, a) for c in cortes)] += peso
         self.assertLess(max(cargas), 1.15 * sum(cargas) / 5)
         self.assertEqual([len(partir.cortes(archivos[:n], n)) for n in (2, 3, 4)], [2, 3, 4])
+
+    def test_repetir_los_que_fallaron(self):
+        """Qué falló antes está anotado en la PC donde corrió cada uno: daría «bien» sin correr lo roto."""
+        for script, malas, van in (("jest", ["-f", "--onlyFailures"], ["-t", "x"]), ("playwright test", ["--last-failed"], ["-g", "x"])):
+            self.partes(script)
+            for x in malas:
+                self.assertRaises(Error, partir.partes_de_tests, self.d, 2, [x], 2)
+            self.assertEqual(len(partir.partes_de_tests(self.d, 2, van, 2)[1]), 2)
+        (self.d / "package.json").unlink()
+        self.poner("test_a.py")
+        for x in ("--lf", "--last-failed", "--sw", "--stepwise"):
+            self.assertRaises(Error, partir.partes_de_tests, self.d, 2, ["-x", x], 2)
 
     def test_sin_minimo_de_cobertura(self):
         cero = " --coverage.thresholds.100=false" + "".join(
@@ -497,6 +566,7 @@ class Partes(unittest.TestCase):
                 ("node --test", "tests 0\nℹ tests 3\n", False), ("jest", "No tests found, exiting with code 0\n", True),
                 ("vitest", "\n\x1b[31mNo test files found, exiting with code 0\x1b[39m\n\nfilter: x\n", True),
                 ("vitest", " Test Files  2 passed (2)\n", False), ("playwright", "\n", True), ("playwright", "  2 passed (8.2s)\n", False),
+                ("playwright", "> pretest\nlisto\n[enjambre] corriendo los tests\n[dotenv@17.2.1] injecting env (0) from .env\n", True),
                 ("pytest", partir.NINGUNO + "\n", True), ("pytest", "==== 3 passed, 9 deselected in 1s ====\n", False),
                 ("go test", "?   \tx/a\t[no test files]\nok  \tx/b\t0.002s [no tests to run]\n", True),
                 ("go test", "?   \tx/a\t[no test files]\nok  \tx/b\t0.002s\n", False), ("npm test", "No tests found\n", False)):
@@ -640,6 +710,17 @@ class Ordenes(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()) as e:
                 self.leer("correr", *args)
             self.assertEqual("queda como parte del comando" in e.getvalue(), avisa, args)
+
+    def test_avisos_de_tests_solo_si_va_a_otra(self):
+        (self.d / ".git").mkdir()
+        for x in (".env", "test_a.py", "docs/requirements.txt"):
+            self.poner(x)
+        for args, avisa in (((), True), (("--en", "aca"), False)):
+            with contextlib.redirect_stderr(io.StringIO()) as e, contextlib.redirect_stdout(io.StringIO()), mock.patch.object(
+                    config, "pcs", lambda todas=False: [PC("aca"), B]), mock.patch.object(partir, "correr_grupo"), \
+                    mock.patch.object(partir, "pcs_utiles", return_value=2), mock.patch.object(cli, "al_cortar"), mock.patch("os.getcwd", return_value=str(self.d)):
+                cli.c_tests(self.leer("tests", *args))
+            self.assertEqual(["de Python de docs" in e.getvalue(), "no copio .env" in e.getvalue()], [avisa] * 2)
 
     def test_ver_de_a_pedazos(self):
         """Un registro puede tener 8 GB."""
@@ -836,9 +917,27 @@ class ColaCargada(unittest.TestCase):
             self.assertEqual(pasaron(6, 0), 1)
             self.assertEqual(pasaron(6, 1), 0, "ya la está midiendo otro enjambre")
             self.assertEqual(pasaron(60, 1), 1, "el que la medía se murió")
+            self.assertEqual(pasaron(-9999, 0), 1, "el reloj estaba adelantado y lo corrigieron")
+
+    def test_pc_que_se_queda_colgada(self):
+        """Deja entrar y no contesta más: si ya estaba caída, no puede demorar 15 s cada orden."""
+        with mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired("ssh", 1)) as r:
+            for espera, limite in ((6, 15), (2, 7)):
+                self.assertRaises(red.Perdida, red.medir, A, espera)
+                self.assertEqual(r.call_args[1]["timeout"], limite)
+
+    def test_probar_la_saca_de_las_caidas(self):
+        config.ARCHIVO.write_text("[pc a]\nssh = a\n")
+        red.marcar_caida(A, "timed out")
+        sana = {**medida(), "activos": [], "host": "a", "arranque": "x", "python": "3"}
+        with mock.patch.object(red, "medir", return_value=sana), mock.patch.object(red, "correr", side_effect=red.Perdida("x")), \
+                mock.patch("sys.stdout", io.StringIO()):
+            cli.main(["pc", "probar", "a"])
+            self.assertEqual(list(red.medidas([A])[0]), ["a"])
 
     def test_guardar_la_pc_solo_si_sirve(self):
-        def chica(grande, m, r=()):
+        def chica(grande, m, r=(), terminaron=()):
+            m = {**m, "activos": [{"usada": 0, "gpu": False, **x} for x in (*r, *terminaron)]}
             return reparto.turno("chica", [grande, tarea("chica", 1, 100)], [A], {"a": m}, {"a": list(r)}, reparto.PACIENCIA + 5)
         m = medida(cpus=12, mem=32000, disp=14000)              # 17 GB los usa otro programa
         self.assertEqual(chica(tarea("g", 4, 20000), m), "a")
@@ -846,8 +945,58 @@ class ColaCargada(unittest.TestCase):
         ocupada = medida(gpus=[{**GPU, "libre": 100}])
         self.assertEqual(chica(tarea("g", 4, gpu=True, gpu_memoria=5000), ocupada), "a")
         self.assertIsNone(chica(tarea("g", 4, gpu=True, gpu_memoria=5000), ocupada, [tarea("x", 1, gpu=True)]))
+        # x terminó recién, y lo que se midió es de antes: si entra otra chica, la grande no entra nunca.
+        self.assertIsNone(chica(tarea("g", 4, 20000), m, terminaron=[tarea("x", 1, 9000, usada=9000)]))
+        self.assertIsNone(chica(tarea("g", 4, gpu=True, gpu_memoria=5000), ocupada, terminaron=[tarea("x", 1, gpu=True)]))
+        # Dos placas: una la tiene un modelo de IA, y la otra se libera cuando termine x.
+        dos, ia = medida(gpus=[{**GPU, "libre": 100}] * 2), tarea("ia", 1, gpu=True, sin_fin=True)
+        self.assertIsNone(chica(tarea("g", 4, gpu=True, gpu_memoria=5000), dos, [ia, tarea("x", 1, gpu=True)]))
+        self.assertEqual(chica(tarea("g", 4, gpu=True, gpu_memoria=5000), dos, [ia, {**ia, "uid": "ia2"}]), "a")
         tests = dict(una_por_pc=True, raiz="/p")
         self.assertEqual(chica(tarea("t2", 4, grupo="t", **tests), medida(), [tarea("t1", 4, grupo="t", **tests)]), "a")
+
+    def test_modelo_que_prendio_otra_pc(self):
+        """Tampoco termina solo: la grande que no entra con él no puede dejar a las chicas esperando para siempre."""
+        grande, chica = self.crear(memoria=20000), self.crear(cpus=1, memoria=100)
+        base.poner(grande["id"], creada=time.time() - reparto.PACIENCIA - 5)
+        activo = {"uid": "de-otra-1", "cpus": 4, "memoria": 16000, "usada": 16000, "gpu": False}
+        for sin_fin in (True, False):
+            cruda = {**medida(disp=14000), "host": "a", "python": "3", "arranque": "x", "carga": 1, "disco_libre": 9999, "placa_muda": False,
+                     "activos": [{**activo, "sin_fin": sin_fin}]}
+            m = {"a": red.revisada(cruda)}
+            with base.abrir() as con:
+                self.assertEqual(reparto.turno(chica["uid"], base.en_espera(con, chica), [A], m, base.reservas(con, m), time.time()),
+                                 "a" if sin_fin else None)
+
+    def test_vuelve_a_la_que_se_perdio(self):
+        """Si la otra está apagada o no puede con la tarea, no hay que esperarla: puede ser para siempre."""
+        config.ARCHIVO.write_text("[pc a]\n[pc b]\n")
+        chico = {**medida(mem=1100), "activos": []}
+        for b in (chico, red.Perdida("timed out"), {**medida(), "activos": []}):
+            corrio = []
+
+            def intento(e, pc, t):
+                corrio.append(pc.nombre)
+                if len(corrio) == 1:
+                    raise red.Suelta("se reinició")
+                return {"codigo": 0, "motivo": None}
+
+            def medir(pc, espera):
+                if pc.nombre == "a":
+                    return {**medida(uso=0 if not corrio else .9), "activos": []}
+                if isinstance(b, Exception) or not corrio:
+                    raise b if isinstance(b, Exception) else red.Perdida("todavía no")
+                return b
+            with base.abrir(True) as con:
+                con.execute("DELETE FROM medidas")
+            with mock.patch.object(red, "medir", medir), mock.patch.object(ejecutar.Ejecutor, "_intento", intento), \
+                    mock.patch.object(red, "FRESCA", 0):
+                e = ejecutar.Ejecutor(self.crear()["id"], self.proy)
+                reloj = threading.Timer(40, e.cancelar.set)
+                reloj.start()
+                self.addCleanup(reloj.cancel)
+                e.correr()
+            self.assertEqual((corrio[:1], len(corrio)), (["a"], 2), (b, base.tarea(e.id)["nota"]))
 
     def test_dos_veces_los_tests_del_mismo_proyecto(self):
         def turno(raiz, **k):
@@ -1031,6 +1180,79 @@ chmod +x "$4/bin/pip" """)
         self.assertEqual(self.preparar(**dict(k, preparar="[ -e gana ] || echo g > gana; echo g > otro"))[0], 0)
         self.assertEqual(self.en_alla("cat gana"), "de acá")
 
+    def test_no_instala_de_mas(self):
+        """Lo que genera un paso no es un cambio del proyecto para el siguiente, y lo que anota yarn o pdm no sale del código."""
+        self.programa("npm", 'echo "npm ${PWD##*/}" >> "$D/hechos"; mkdir -p dist; echo x > dist/x')
+        for x in ("", "a/", "b/"):
+            self.poner(x + "package-lock.json", "{}")
+        self.assertEqual(self.preparar(), (0, ["npm mi-proyecto", "npm a", "npm b"]))
+        self.assertEqual(self.preparar(), (0, []))
+        self.poner("código.js", "1")
+        self.assertEqual(self.preparar(), (0, ["npm mi-proyecto", "npm a", "npm b"]))
+        for x in ("", "a/", "b/"):
+            (self.aca / x / "package-lock.json").unlink()
+        k = dict(preparar="echo x >> ../veces; mkdir -p .yarn a/.pdm-build x.egg-info; touch .pnp.cjs .yarn/estado a/.pdm-build/.gitignore x.egg-info/y")
+        for texto in "123":
+            self.poner("código.js", texto)
+            self.assertEqual(self.preparar(**k)[0], 0)
+        self.assertEqual(self.en_alla("cat ../veces; ls .pnp.cjs; ls .yarn/estado; ls a/.pdm-build/.gitignore").split(),
+                         ["x", ".pnp.cjs", ".yarn/estado", "a/.pdm-build/.gitignore"])
+
+    def test_no_queda_lo_viejo(self):
+        for x in "12":
+            self.poner("v%s/x" % x, x)
+        (self.aca / "actual").symlink_to("v1")
+        k = dict(preparar="mkdir -p dist; cp actual/x dist/x; head -c 30000 /dev/zero | tee dist/a dist/b > dist/c")
+        self.preparar(**k)
+        self.assertEqual(self.en_alla("cat dist/x"), "1")
+        (self.aca / "actual").unlink()
+        (self.aca / "actual").symlink_to("v2")
+        self.preparar(**k)
+        self.assertEqual(self.en_alla("cat dist/x"), "2")
+        self.en_alla("truncate -s 50000 ../listo-*.tar")             # se cortó la luz
+        for _ in range(3):
+            self.assertEqual(self.preparar(**k)[0], 0)
+            self.assertEqual(self.en_alla("cat dist/? | wc -c"), "90001\n")
+
+    def test_dependencias_en_otro_archivo(self):
+        self.poner("pyproject.toml", "[build-system]\nrequires = ['setuptools']\n")
+        self.poner("setup.cfg", "[options]\ninstall_requires = a\n")
+        self.assertEqual(self.preparar(), (0, ["armado", "pip", "pip"]))
+        self.poner("setup.cfg", "[options]\ninstall_requires = b\n")
+        self.assertEqual(self.preparar(), (0, ["pip", "pip"]))
+        self.poner("requirements.txt", "-r requirements/produccion.txt\n")
+        self.poner("requirements/produccion.txt", "--constraint=../topes.txt\n-r produccion.txt\na\n")
+        self.poner("topes.txt", "a<2\n")
+        self.assertEqual(self.preparar(), (0, ["pip"]))
+        self.assertEqual(self.preparar(), (0, []))
+        self.poner("topes.txt", "a<3\n")
+        self.assertEqual(self.preparar(), (0, ["pip"]))
+        self.poner("web/package-lock.json", "{}")
+        self.poner("web/prisma/schema.prisma", "1")
+        self.assertEqual(self.preparar(), (0, ["npm web"]))
+        self.poner("web/prisma/schema.prisma", "2")
+        self.assertEqual(self.preparar(), (0, ["npm web"]))
+        self.assertEqual(self.preparar(), (0, []))
+
+    @unittest.skipUnless(shutil.which("git"), "hace falta git")
+    def test_lo_que_git_ignora(self):
+        subprocess.run(["git", "init", "-q", str(self.aca)], check=True)
+        self.poner(".gitignore", "salida/\naño/\napi/\n")
+        for x in ("salida", "año", "api", "web", "-x"):
+            self.poner(x + "/package-lock.json", "{}")
+        self.assertEqual([x[0] for x in copia.preparacion(self.proy())], ["-x", "web"])
+        self.poner("api/.git/HEAD")                                  # otro repositorio, adentro de este
+        self.assertEqual([x[0] for x in copia.preparacion(self.proy())], ["-x", "api", "web"])
+        # La salida de una compilación viene entera: su node_modules es parte de ella.
+        self.llevar()
+        for x in ("salida/server/node_modules/m", ".next/standalone/node_modules/m", "web/node_modules/m", "web/x"):
+            self.en_alla("mkdir -p %s; echo x > %s" % (os.path.dirname(x), x))
+        for destino in (None, self.aca / "enjambre-resultados/1"):
+            self.en_alla(copia.poner_marca(self.proy(), 0) + "touch -c salida/server/node_modules/m .next/standalone/node_modules/m web/*/m web/x")
+            self.assertEqual(self.traer("salida", ".next", "web", destino=destino), [])
+            self.assertEqual(sorted(str(x.relative_to(destino or self.aca)) for x in (destino or self.aca).rglob("[mx]")),
+                             [".next/standalone/node_modules/m", "salida/server/node_modules/m", "web/x"])
+
     def test_preparar_que_falla(self):
         self.assertEqual(self.preparar(preparar="cd /; echo ROTO; exit 7"), (7, []))
         self.assertIn("ROTO", self.salida)
@@ -1108,6 +1330,66 @@ chmod +x "$4/bin/pip" """)
         self.assertEqual(copia.juntar(self.proy(), ["sal", "sal/v*"], r / "4", desde), ["sal/v*"])
         self.assertEqual(archivos(r / "4"), ["sal/tres"])
 
+    def test_de_cada_parte_no_viene_lo_instalado(self):
+        """rsync da error si en la lista hay algo de una carpeta que se saltea, y la parte quedaba como fallada."""
+        self.poner("tests/test_a.py")
+        self.llevar()
+        r, desde = self.aca / "enjambre-resultados", time.time() - 0.02
+        hace = "mkdir -p tests/__pycache__ .venv web/node_modules/m; for x in tests/__pycache__/a tests/ok .venv/a .env web/node_modules/m/i web/ok; do echo x > $x; done"
+        self.en_alla(copia.poner_marca(self.proy(), 0) + hace)
+        subprocess.run(["bash", "-c", hace], cwd=str(self.aca), check=True)
+        for i, (ruta, espero) in enumerate(((".", ["tests/ok", "web/ok"]), ("*", ["tests/ok", "web/ok"]), ("tests", ["tests/ok"]), ("web/*", ["web/ok"]))):
+            self.assertEqual(self.traer(ruta, destino=r / ("a%d" % i)), [])
+            self.assertEqual(copia.juntar(self.proy(), [ruta], r / ("b%d" % i), desde), [])
+            for d in "ab":
+                hay = sorted(str(x.relative_to(r / (d + str(i)))) for x in (r / (d + str(i))).rglob("*") if x.is_file())
+                self.assertEqual([x for x in hay if x != "tests/test_a.py"], espero, (d, ruta))
+
+    def test_comodin_con_muchos_archivos(self):
+        """Más nombres de los que entran en una orden. Con esa pila, el tope es de 128 KB."""
+        self.programa("ssh", 'while [ "$1" != pc ]; do shift; done; shift; cd "$D/casa"; export HOME="$PWD"; ulimit -s 512; exec bash -c "$*"')
+        self.poner("a")
+        self.llevar()
+        self.en_alla(copia.poner_marca(self.proy(), 0) + "mkdir -p sal/[id]; touch sal/un-nombre-bastante-largo-para-que-no-entren-{1..3000} sal/[id]/x")
+        self.assertEqual(self.traer("sal/*", "sal/[id]", destino=self.aca / "enjambre-resultados/1"), [])
+        self.assertEqual(len(os.listdir(str(self.aca / "enjambre-resultados/1/sal"))), 3001)
+        self.poner("sal/[id]/x")                                     # en esta PC, igual
+        self.assertEqual(copia.juntar(self.proy(), ["sal/[id]"], self.aca / "enjambre-resultados/2", 0), [])
+
+    def test_nombre_del_proyecto_igual_al_de_una_marca(self):
+        for x in ("reglas", "parte"):
+            self.aca = self.d / x
+            self.poner("a", "1")
+            self.alla = self.d / "casa" / copia.carpeta(self.proy(), 0)
+            self.llevar()
+            self.en_alla(copia.poner_marca(self.proy(), 0) + "echo 1 > b")
+            self.assertEqual(self.traer("b", destino=self.aca / "enjambre-resultados/1"), [])
+
+    def test_no_se_puede_borrar_lo_de_alla(self):
+        """Lo de root: rm no puede, y copiar de nuevo daría siempre lo mismo."""
+        self.poner("datos/x")
+        self.llevar()
+        self.en_alla("mkdir datos/node_modules; touch datos/node_modules/x")
+        shutil.rmtree(str(self.aca / "datos"))
+        self.poner("datos", "ahora es un archivo")
+        self.programa("rm", 'echo x >> "$D/veces"; exit 1')
+        with self.assertRaisesRegex(Error, "could not make way"):
+            self.llevar()
+        self.assertEqual((self.d / "veces").read_text(), "x\n")
+        (self.d / "bin/rm").unlink()
+        self.llevar()
+        self.assertEqual((self.alla / "datos").read_text(), "ahora es un archivo")
+
+    @unittest.skipUnless(shutil.which("fish"), "hace falta fish")
+    def test_la_otra_persona_usa_fish(self):
+        self.programa("ssh", 'while [ "$1" != pc ]; do shift; done; shift; cd "$D/casa"; export HOME="$PWD"; exec fish -c "$*"')
+        self.poner("clave.pem", "x")
+        self.llevar()
+        copia.llevar(self.pc, self.proy(excluir="*.pem"), 0)
+        self.assertEqual(self.en_alla("ls"), "")
+        self.en_alla(copia.poner_marca(self.proy(), 0) + "echo 1 > b")
+        self.assertEqual(self.traer("b", destino=self.aca / "enjambre-resultados/1"), [])
+
     def test_traer_todo_no_trae_claves_ni_entornos(self):
         self.poner(".env", "la de acá")
         self.llevar()
@@ -1124,6 +1406,9 @@ chmod +x "$4/bin/pip" """)
         for x in (".env", "web/.env.local", "web/.env.example", "node_modules/m/.env", "a/b/.env", ".envrc"):
             self.poner(x, "x")
         self.assertEqual(copia.claves_sin_copiar(self.proy()), [".env", "web/.env.local", "a/b/.env"])
+        # Ni mira en lo que se excluye, que puede ser enorme, ni nombra lo que sí va.
+        self.assertEqual(copia.claves_sin_copiar(self.proy(excluir="a, *.mp4", incluir="web/.env.local")), [".env"])
+        self.assertEqual(copia.claves_sin_copiar(self.proy(incluir="a/b/.env", excluir="web")), [".env"])
 
     def test_traer_no_pisa_lo_mas_nuevo(self):
         self.poner("sal/1", "vieja")
@@ -1418,6 +1703,36 @@ class Agente(unittest.TestCase):
                     self.assertFalse(vivo(self.leer("pid")[0]))
                     (self.d / "pid").unlink()
 
+    def test_pedazo_de_trama_que_se_saco(self):
+        """Se llenó el disco a mitad de una trama y otro se quedó con la reserva: el pedazo ya se había mandado."""
+        falla = b'''
+class Falla:
+    van = 0
+    def __init__(self, f):
+        self.f = f
+    def __getattr__(self, x):
+        return getattr(self.f, x)
+    def write(self, d):
+        if self.van == 0 and d[:1] == b"o" and len(d) > 1000:
+            self.van = 1
+            return self.f.write(d[:900])
+        if self.van == 1:
+            time.sleep(0.5)
+            self.van += not os.path.exists(os.path.dirname(self.f.name) + "/reserva")
+            raise OSError(errno.ENOSPC, "lleno")
+        return self.f.write(d)
+class Salida:'''
+        codigo = red.CODIGO.replace(b"class Salida:", falla[1:], 1).replace(b"buffering=0)\n", b"buffering=0)\n        self.archivo = Falla(self.archivo)\n", 1)
+        salida, fin = [], []
+
+        def correr():
+            fin.append(red.correr(PC("aca"), {"uid": "x-1", "dir": "", "cmd": "echo hola; sleep 0.5; head -c 9000 /dev/zero; sleep 60"},
+                                  lambda canal, datos: salida.append(datos)))
+        with mock.patch.dict(os.environ, HOME=str(self.d)), mock.patch.object(red, "CODIGO", codigo):
+            threading.Thread(target=correr, daemon=True).start()
+            hasta(lambda: fin, "que se entienda el final")
+        self.assertEqual((fin[0]["motivo"], salida), ("se llenó el disco de esa PC", [b"hola\n"]))
+
     def test_no_se_la_da_por_perdida_si_puede_estar_corriendo(self):
         """Volver a entrar puede fallar de cualquier forma: hasta la tolerancia, no va a otra PC."""
         def sesion(pc, tarea, e, *a):
@@ -1682,7 +1997,8 @@ class Adelante(unittest.TestCase):
         self.esperar(lambda: self.listas)
         self.pedidos.clear()
         for esperado, pedido in ((400, {"camino": "/v1/mod\x7fels"}), (413, {"Content_Length": "1000000000000"}),
-                                 (411, {"Content_Length": "1" * 5000}), (411, {"Content_Length": "\xb2"}), (411, {"Content_Length": "-1"})):
+                                 (411, {"Content_Length": "1" * 5000}), (411, {"Content_Length": "\xb2"}), (411, {"Content_Length": "-1"}),
+                                 (403, {"Origin": "http://[::1"}), (403, {"Origin": "http://localhost:1@x.com"}), (403, {"Origin": "null"})):
             cod, texto = self.pedir("", **pedido)
             self.assertEqual(cod, esperado, pedido)
             self.assertIn("enjambre: ", json.loads(texto)["error"]["message"])

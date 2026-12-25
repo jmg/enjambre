@@ -3,6 +3,7 @@ Si la PC se cae en el medio, la manda a otra."""
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import threading
@@ -156,7 +157,7 @@ class Ejecutor:
         return {"uid": uid or base.uid_alla(t), "dir": dir_, "cmd": comando, "cpus": t["cpus"],
                 "memoria": t["memoria"], "gpu": bool(t["gpu"]), "limite": t["opciones"].get("limite"),
                 "login": not pc.local, "antes": pc.antes, "quien": socket.gethostname(),
-                "nombre": self.proy.raiz.name, "env": env}
+                "nombre": self.proy.raiz.name, "sin_fin": t["opciones"].get("sin_fin"), "env": env}
 
     def _medida(self, m):
         base.poner(self.id, usada=m["usada"], pico=max(m["pico"], base.tarea(self.id)["pico"]))
@@ -222,6 +223,9 @@ class Ejecutor:
 
     def _intento(self, pc, t):
         o, self._c = t["opciones"], None
+        destino = self.proy.raiz / o["traer_a"] if o.get("traer_a") else None
+        if destino and t["intentos"] > 1:       # lo que alcanzó a venir de la PC que se perdió no es de este intento
+            shutil.rmtree(str(destino), ignore_errors=True)
         if pc.local:
             c, dir_ = None, str(self.proy.raiz)
         elif o.get("sin_copiar"):
@@ -273,7 +277,6 @@ class Ejecutor:
             self.avisar(fin["motivo"])
         elif fin["codigo"] == 137:
             self.avisar("la mató el sistema (código 137): casi siempre es que faltó memoria")
-        destino = self.proy.raiz / o["traer_a"] if o.get("traer_a") else None
         faltan = []
         if c and o.get("traer"):
             base.poner(self.id, estado="trayendo")
@@ -370,6 +373,12 @@ class Ejecutor:
         """Las PCs que le quedan a una que ya falló en alguna."""
         return reparto.permitidas(base.pedido(t), [p for p in self.grupo.pcs(self.avisar) if p.activa])
 
+    def _sirve_otra(self, t):
+        """¿Alguna de esas contesta y podría con la tarea? A una apagada se la puede esperar para siempre."""
+        pedido, otras = base.pedido(t), self._otras(t)
+        buenas = red.medidas(otras)[0]
+        return any(not reparto.imposible(pedido, reparto.capacidad(p, buenas[p.nombre], [])) for p in otras if p.nombre in buenas)
+
     def correr(self):
         """Devuelve el código de salida del comando."""
         estado, codigo, nota = "error", 1, ""
@@ -414,8 +423,8 @@ class Ejecutor:
                     nota = ""
                     if not o.get("en") and not (o.get("datos") and pc.datos_id):    # sin esa, la carpeta no está en ninguna
                         o["excluir"] = sorted(set(o.get("excluir", [])) | {pc.nombre})
-                        if not self._otras(t):
-                            o["excluir"] = []       # ya fallaron todas: que vuelva la que vuelva
+                        if not self._sirve_otra(t):
+                            o["excluir"] = []       # no hay otra: que vuelva la que vuelva
                     self.avisar("vuelve a la cola")
                     base.poner(self.id, estado="espera", pc=None, opciones=json.dumps(o))
         except (Cancelada, copia.Cortada):

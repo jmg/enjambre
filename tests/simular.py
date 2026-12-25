@@ -477,6 +477,21 @@ def t_wifi_copia_cortada():
     assert red.pasados < 52e6, "copió de nuevo desde cero: %d" % red.pasados
 
 
+def t_wifi_se_pierde_trayendo():
+    """Lo que alcanzó a venir de la PC que se perdió no se mezcla con lo que trae la otra."""
+    red = Wifi("a", mbs=2)
+    c = Caso("trayendo", redes={"a": red, "b": Wifi("b")}, tolerancia=12, ajustes={"a": "preferencia = 50\n"}, archivos={
+        "package.json": NODE["package.json"], "tests/a.test.js":
+            "const f=require('fs'); f.mkdirSync('sal'); for (let i=0; i<30; i++)"
+            " f.writeFileSync('sal/'+require('os').hostname()+'-'+i, require('crypto').randomBytes(1e6))"})
+    p = c.abrir("tests", "--cpus", "1", "--partes", "1", "--traer", "sal")
+    hasta(lambda: len(list(c.p.glob("enjambre-resultados/*/parte-1/sal/sim-a-*"))) > 3, que="traer")
+    red.mudo = True
+    o, e = p.communicate(timeout=con_carga(100))
+    igual(p.returncode, 0, o.decode())
+    igual(sorted(os.listdir(str(next(c.p.glob("enjambre-resultados/*/parte-1/sal"))))), sorted("sim-b-%d" % i for i in range(30)))
+
+
 def t_wifi_nunca_corre_en_dos():
     red = Wifi("a")
     c = Caso("doble", pcs="ab", archivos={"x": "x"}, redes={"a": red, "b": Wifi("b")}, tolerancia=12,
@@ -701,6 +716,11 @@ def t_raro_archivos_de_root_alla():
     c.escribir("datos/x", "nuevo")
     cod, o, e = c("correr", "--cpus", "1", "--en", "sim-a", "cat datos/x")
     assert cod == 1 and "nuevo" not in o and "datos" in e, "corrió con archivos viejos sin decirlo: %s" % ((cod, o, e),)
+    sh("docker", "exec", MARCA + "-a", "bash", "-c", "cd '%s' && mkdir -m 700 datos/pg && touch datos/pg/f" % donde)
+    shutil.rmtree(str(c.p / "datos"))
+    c.escribir("datos", "ahora es un archivo")
+    cod, o, e = c("correr", "--cpus", "1", "--en", "sim-a", "cat datos")
+    assert cod == 1 and "sudo rm -rf" in e, (cod, o, e)
 
 
 def t_raro_cancelar_sin_senal_y_repetir():
@@ -1832,6 +1852,24 @@ def t_cola_se_pierde_una_hermana():
     en_pc("a", "kill -9 $(ps -o ppid= -p $(pgrep -f ^hermana-sleep | head -1))")
     o, e = p.communicate(timeout=con_carga(100))
     igual((p.returncode, sorted(re.findall(r"\| (.*)", o.decode()))), (0, ["MIO", "x"]), o.decode() + e.decode())
+
+
+def t_cola_se_pierde_y_la_otra_esta_apagada():
+    """Vuelve a la que se perdió: a una apagada desde antes la esperaría para siempre."""
+    red = Wifi("d")
+    red.cortar()
+    c = Caso("apagada2", pcs="bd", redes={"b": Wifi("b"), "d": red})
+    p = c.abrir("correr", "--sin-copiar", "--cpus", "1", "--memoria", "50M",
+                "echo v >> ~/apagada2; [ $(wc -l < ~/apagada2) = 2 ] || exec -a apagada2-sleep sleep 99; echo LISTO-$(hostname)")
+    hasta(lambda: en_pc("b", "pgrep -f ^apagada2-sleep"), que="arrancar")
+    time.sleep(1)
+    en_pc("b", "kill -9 $(ps -o ppid= -p $(pgrep -f ^apagada2-sleep | head -1))")
+    try:
+        o, e = p.communicate(timeout=con_carga(60))
+    except subprocess.TimeoutExpired:
+        p.send_signal(signal.SIGINT)
+        raise AssertionError("quedó esperando: %s" % (p.communicate(),))
+    igual((p.returncode, o), (0, b"LISTO-sim-b\n"), e.decode())
 
 
 def t_cola_matan_al_que_abrio_el_puerto():

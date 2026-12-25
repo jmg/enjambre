@@ -82,7 +82,10 @@ def _ssh_valido(destino):
 def leer_ini(ruta):
     c = configparser.ConfigParser(interpolation=None)
     try:
-        c.read(ruta, encoding="utf-8")
+        with open(ruta, encoding="utf-8") as f:
+            c.read_file(f)
+    except OSError as e:        # si no, parecería vacío, y al guardar se perderían las PCs
+        raise Error("No puedo leer %s: %s." % (ruta, e.strerror))
     except (configparser.Error, UnicodeDecodeError) as e:
         raise Error("No entiendo %s: %s" % (ruta, " ".join(str(e).split())))
     return c
@@ -105,6 +108,11 @@ def cambiando():
     with open(DIR_CONFIG / ".candado", "w") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         c = _leer()
+        for seccion in [x for x in c.sections() if x.startswith("pc ")]:    # a mano se escribe también «[pc  torre]»
+            bien = "pc " + seccion[3:].strip()
+            if bien != seccion:
+                c[bien] = dict(c[seccion])
+                c.remove_section(seccion)
         yield c
         guardar(c)
 
@@ -116,12 +124,14 @@ def guardar(c):
         for opcion, valor in c[seccion].items():
             if re.search(r"[\x00-\x08\x0b-\x1f\x7f\x85\u2028\u2029]", valor):      # un \r se volvería a leer como otra línea
                 raise Error("«%s» de [%s] tiene un carácter que no se ve, y así no lo guardo." % (opcion, seccion))
-    nuevo = ARCHIVO.with_suffix(".tmp")
+    real = Path(os.path.realpath(ARCHIVO))      # puede ser un enlace, como los de dotfiles
+    nuevo = real.with_suffix(".tmp")
     with open(nuevo, "w", encoding="utf-8") as f:
+        os.chmod(nuevo, 0o600)                  # fuera de DIR_CONFIG no lo cuida nadie
         f.write("# PCs de enjambre. Se puede editar a mano; las opciones están en el README.\n"
                 "# «enjambre pc» y «enjambre datos» lo vuelven a escribir entero: los comentarios que agregues se pierden.\n\n")
         c.write(f)
-    nuevo.replace(ARCHIVO)
+    nuevo.replace(real)
 
 
 def pcs(todas=False):
@@ -256,7 +266,7 @@ def proyecto(desde=None, raiz=None, copiar=True):
         if sum((d / ".git").exists() for d in hijos) > 3 or (
                 len(hijos) > 40 and not any((base / m).exists() for m in MARCAS)):
             raise Error("%s parece una carpeta con muchos proyectos. Entrá a uno, o poné --raiz." % base)
-    if not raiz and (base / ".enjambre-datos").exists():
+    if copiar and not raiz and (base / ".enjambre-datos").exists():
         raise Error("La carpeta a copiar sería la compartida entera (%s). Entrá a la carpeta del proyecto, o poné --raiz." % base)
     opciones = {}
     if (base / ARCHIVO_PROYECTO).exists():

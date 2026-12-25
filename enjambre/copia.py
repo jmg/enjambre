@@ -80,11 +80,11 @@ def claves_sin_copiar(proy):
     """Los .env que quedan acá: puede ser la razón de que algo falle allá."""
     if any(x.startswith(".env") for x in proy.lista("incluir")):
         return []
-    hay = []
+    hay, no_va = [], saltea(proy)
     for madre, carpetas, archivos in os.walk(proy.raiz):
-        carpetas[:] = [x for x in carpetas if x not in NUNCA]
-        hay += [os.path.relpath(os.path.join(madre, x), proy.raiz) for x in archivos
-                if (x == ".env" or x.startswith(".env.")) and x not in CLAVES_SI]
+        rel = os.path.relpath(madre, proy.raiz) + "/" if madre != str(proy.raiz) else ""
+        carpetas[:] = [x for x in carpetas if not no_va(rel + x + "/")]
+        hay += [rel + x for x in archivos if (x == ".env" or x.startswith(".env.")) and no_va(rel + x)]
     return sorted(hay, key=lambda x: (x.count("/"), x))
 
 
@@ -187,9 +187,14 @@ def _nombrar(nombres):
 
 
 def borrar_copia(pc, proy, n):
-    """La copia entera, con lo instalado y sus marcas."""
-    subprocess.run(ssh(pc) + [pc.ssh, "rm -rf -- " + shlex.quote(os.path.dirname(carpeta(proy, n)))],
-                   stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    """La copia entera, con lo instalado y sus marcas. Devuelve 1 si quedó algo que no se puede borrar."""
+    return subprocess.run(ssh(pc) + [pc.ssh, "rm -rf -- " + shlex.quote(os.path.dirname(carpeta(proy, n)))],
+                          stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+
+
+def _con_bash(orden):
+    """--rsync-path con algo antes. Quien usa esa PC puede tener otra terminal, como fish, que no entiende esto."""
+    return "--rsync-path=bash -c %s bash" % shlex.quote(orden + ' rsync "$@"')
 
 
 def llevar(pc, proy, n, cortar=None, avisar=None, borrar=True, fue=None):
@@ -202,10 +207,10 @@ def llevar(pc, proy, n, cortar=None, avisar=None, borrar=True, fue=None):
         codigo, salida, error = _rsync(pc, [
             *(["--delete", "--ignore-errors"] if borrar else []), *(["-8", "--out-format=>%n"] if fue is not None else []), "--stats", "--chmod=u+rwX",
             # LC_ALL: los errores se reconocen por su texto en inglés.
-            "--rsync-path=export LC_ALL=C; %s mkdir -p %s && chmod 700 %s && rsync" % (
+            _con_bash("export LC_ALL=C; %s mkdir -p %s && chmod 700 %s &&" % (
                 # Con --vivo no: ahí adentro está corriendo la tarea.
-                "[ \"$(cat %s/reglas 2>/dev/null)\" = %s ] || rm -rf %s; mkdir -p %s && echo %s > %s/reglas &&" % (
-                    lugar, reglas, lugar, lugar, reglas, lugar) if borrar else "", shlex.quote(destino), COPIAS),
+                "[ \"$(cat %s/+reglas 2>/dev/null)\" = %s ] || rm -rf %s; mkdir -p %s && echo %s > %s/+reglas &&" % (
+                    lugar, reglas, lugar, lugar, reglas, lugar) if borrar else "", shlex.quote(destino), COPIAS)),
             *filtros(proy), "%s/" % proy.raiz, "%s:%s/" % (pc.ssh, destino)], cortar, avisar)
     except SinLugar:
         if borrar:                  # que no le quede el disco lleno con una copia a medias
@@ -215,12 +220,12 @@ def llevar(pc, proy, n, cortar=None, avisar=None, borrar=True, fue=None):
         fue.update(x[1:] for x in salida.splitlines() if x[:1] == ">")
     if codigo == 23:
         sin_leer, movido, viejo, grave = problemas(error, proy.raiz)
-        if borrar and any("could not make way" in x for x in grave):     # en su lugar hay una carpeta con algo instalado
-            borrar_copia(pc, proy, n)
+        # En lugar de un archivo hay una carpeta con algo instalado. Si no se deja borrar, no se insiste.
+        if borrar and any("could not make way" in x for x in grave) and borrar_copia(pc, proy, n) != 1:
             return llevar(pc, proy, n, cortar, avisar)
         if grave:
             raise Error("No pude copiar el proyecto a %s: %s%s" % (
-                pc.nombre, " / ".join(grave[:3])[:600], "" if "Permission denied" not in grave[0] else
+                pc.nombre, " / ".join(grave[:3])[:600], "" if "Permission denied" not in error else
                 "\nQuizá en la copia de allá hay archivos de root, de un contenedor. Se borra con: "
                 "ssh -t %s sudo rm -rf %s" % (pc.ssh, os.path.dirname(destino))))
         if sin_leer:
@@ -276,15 +281,21 @@ def adentro(proy, aca, ruta):
 AL_TRAER = ["-R", "--no-implied-dirs", "-u", "--exclude=.git", "--exclude=.git/**"]
 
 
-def sin_lo_instalado(ruta):
-    """Lo que no se lleva tampoco se trae, salvo que lo nombren: acá hay otro .venv y otro .env."""
-    partes = ruta.split("/")
-    return ["--include=" + x for x in CLAVES_SI] + ["--exclude=" + x for x in NUNCA + CLAVES_NO
-                                                    if not any(fnmatch.fnmatchcase(y, x) for y in partes)]
+def no_se_trae(proy, ruta):
+    """Lo que no se lleva tampoco se trae: acá hay otro .venv y otro .env. Pero si nombran uno, o la salida de una
+    compilación, va entero: el node_modules de adentro es parte de ella."""
+    propias = NUNCA + CLAVES_NO
+    if any(fnmatch.fnmatchcase(y, x) for y in ruta.split("/") for x in propias) or ruta != "." and _ignoradas(proy.raiz, [ruta]):
+        return [".git"]
+    return propias
+
+
+def _filtrar(reglas):
+    return ["--include=" + x for x in CLAVES_SI] + ["--exclude=" + x for x in reglas]
 
 
 def _marca(proy, n):
-    return shlex.quote(os.path.dirname(carpeta(proy, n)) + "/parte")
+    return shlex.quote(os.path.dirname(carpeta(proy, n)) + "/+parte")       # con +, no se puede llamar así la copia
 
 
 def poner_marca(proy, n):
@@ -300,18 +311,22 @@ def traer(pc, proy, n, rutas, destino=None, cortar=None, avisar=None):
     for ruta in [ruta_valida(x, False) for x in rutas]:
         adentro(proy, aca, ruta)
         aca.mkdir(parents=True, exist_ok=True)
-        inicio = time.time()
+        inicio, fuera = time.time(), no_se_trae(proy, ruta)
         try:
             listar, desde = "", ["%s:%s/./%s" % (pc.ssh, carpeta(proy, n), ruta)]
             if destino:
-                # Los comodines, sin comillas. Por la fecha de cambio y no la de modificación, que cp -p conserva.
-                listar = '(cd %s && find ./%s ! -type d -cnewer "$HOME"/%s -print0) > %s.lista 2>/dev/null; ' % (
+                # Por la fecha de cambio y no la de modificación, que cp -p conserva. Lo que no se trae no puede estar
+                # en la lista: rsync da error.
+                buscar = 'find "$@" \\( %s \\) ! \\( %s \\) -prune -o ! -type d -cnewer "$0" -print0' % (
+                    _en_find(fuera), _en_find(CLAVES_SI))
+                # Los comodines, sin comillas. Con xargs, porque pueden dar más nombres de los que entran en una orden.
+                listar = "(cd %s && printf '%%s\\0' ./%s | xargs -0 sh -c %s \"$HOME\"/%s) > %s.lista 2>/dev/null; " % (
                     shlex.quote(carpeta(proy, n)), re.sub(r"[^*?\[\]]+", lambda x: shlex.quote(x.group(0)), ruta),
-                    _marca(proy, n), _marca(proy, n))
-                desde = ["-0", "--files-from=:%s/parte.lista" % os.path.dirname(carpeta(proy, n)),
+                    shlex.quote(buscar), _marca(proy, n), _marca(proy, n))
+                desde = ["-0", "--files-from=:%s/+parte.lista" % os.path.dirname(carpeta(proy, n)),
                          "%s:%s/" % (pc.ssh, carpeta(proy, n))]
             codigo, salida, error = _rsync(pc, [
-                *AL_TRAER, *sin_lo_instalado(ruta), "--stats", "--rsync-path=" + listar + "date +rsync-hora:%s >&2; rsync",
+                *AL_TRAER, *_filtrar(fuera), "--stats", _con_bash(listar + "date +rsync-hora:%s >&2;"),
                 *desde, "%s/" % aca], cortar, avisar)
         except SinLugar:
             raise Error("No queda lugar en el disco de esta PC para traer «%s»." % ruta)
@@ -337,12 +352,16 @@ def juntar(proy, rutas, destino, desde):
     """Como traer(), para una parte que corrió en esta misma PC, desde la hora `desde`."""
     faltan = []
     for ruta in [ruta_valida(x, False) for x in rutas]:
-        hay = []
-        for x in proy.raiz.glob(ruta) if ruta != "." else [proy.raiz]:
+        hay, fuera = [], no_se_trae(proy, ruta)
+
+        def va(x):
+            return x in CLAVES_SI or not any(fnmatch.fnmatchcase(x, y) for y in fuera)
+        # Como en la terminal: un [id] que no es comodín de nada es ese nombre.
+        for x in ([x for x in proy.raiz.glob(ruta) if va(x.name)] or [proy.raiz / ruta]) if ruta != "." else [proy.raiz]:
             for madre, carpetas, archivos in os.walk(x) if x.is_dir() and not x.is_symlink() else [(x.parent, [], [x.name])]:
                 archivos += [d for d in carpetas if os.path.islink(os.path.join(madre, d))]
-                carpetas[:] = [d for d in carpetas if d not in NUNCA]
-                for y in archivos:
+                carpetas[:] = [d for d in carpetas if va(d)]
+                for y in filter(va, archivos):
                     y = os.path.join(madre, y)
                     try:
                         if os.lstat(y).st_ctime >= desde:
@@ -353,7 +372,7 @@ def juntar(proy, rutas, destino, desde):
             faltan.append(ruta)
             continue
         destino.mkdir(parents=True, exist_ok=True)
-        r = subprocess.run(["rsync", "-a", *AL_TRAER, *sin_lo_instalado(ruta), "-0", "--files-from=-", "./", "%s/" % destino],
+        r = subprocess.run(["rsync", "-a", *AL_TRAER, *_filtrar(fuera), "-0", "--files-from=-", "./", "%s/" % destino],
                            input=b"".join(b"./" + os.fsencode(os.path.relpath(y, proy.raiz)) + b"\0" for y in hay),
                            cwd=str(proy.raiz), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         if r.returncode:
@@ -372,11 +391,12 @@ def _varios(raiz):
 
 
 def _ignoradas(raiz, carpetas):
-    """Las que git ignora son salida de una compilación: su package.json no es para instalar acá."""
+    """Las que git ignora son salida de una compilación: su package.json no es para instalar acá. Una con su propio
+    .git no: es otro proyecto."""
     try:
-        r = subprocess.run(["git", "check-ignore", *(d.name for d in carpetas)], cwd=str(raiz), stdout=subprocess.PIPE,
-                           stderr=subprocess.DEVNULL)
-        return set(os.fsdecode(r.stdout).splitlines())
+        r = subprocess.run(["git", "check-ignore", "--stdin", "-z"], input=b"".join(os.fsencode(x) + b"/\0" for x in carpetas),
+                           cwd=str(raiz), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        return {x[:-1] for x in os.fsdecode(r.stdout).split("\0") if x and not (raiz / x / ".git").exists()}
     except OSError:
         return set()
 
@@ -401,7 +421,7 @@ def preparacion(proy):
         carpetas = sorted(d for d in proy.raiz.iterdir()
                           if d.is_dir() and not d.is_symlink() and d.name not in NUNCA + ["requirements"]
                           and not d.name.startswith(".") and os.access(d, os.R_OK | os.X_OK))[:40]
-        ignoradas = _ignoradas(proy.raiz, carpetas)
+        ignoradas = _ignoradas(proy.raiz, [d.name for d in carpetas])
         carpetas = [d for d in carpetas if d.name not in ignoradas]
     for d in [proy.raiz] + carpetas:
         aca, archivos = [], []
@@ -430,6 +450,9 @@ def preparacion(proy):
                                 "--immutable" if "\n__metadata:" in leer("yarn.lock") else "--frozen-lockfile"))
         elif re.search(r'"(devD|d)ependencies"\s*:\s*\{\s*"', leer("package.json")) and hay("package.json"):
             aca.append("npm install --no-audit --no-fund --no-package-lock")
+        if aca:         # el cliente de Prisma y los parches van a parar a node_modules
+            for x in sorted([*d.glob("prisma/**/*.prisma"), *d.glob("patches/*.patch")]):
+                hay(str(x.relative_to(d)))
         if aca and any(d.glob("playwright.config.*")):
             aca.append("npx playwright install")
         texto = leer("pyproject.toml")
@@ -442,9 +465,17 @@ def preparacion(proy):
         pedidos += ["requirements/" + x for x in (
             "base.txt", "requirements.txt", "requirements-dev.txt", "requirements-test.txt", "requirements-tests.txt",
             "dev.txt", "test.txt", "tests.txt") if propia and hay("requirements/" + x)]
+        vistos = list(pedidos)
+        for x in vistos:            # también los que nombran esos, con -r o -c
+            for y in re.findall(r"^\s*(?:-[rc]|--requirement|--constraint)[\s=]*([^\s#]+)", leer(x), re.M):
+                y = os.path.normpath(os.path.join(os.path.dirname(x), y))
+                if y not in vistos and hay(y):
+                    vistos.append(y)
         if pedidos:
             aca += [armar, pip + " ".join("-r " + x for x in pedidos)]
         elif propia and re.search(r"^\[(project|build-system)\]", texto, re.M) and hay("pyproject.toml"):
+            for x in ("setup.cfg", "setup.py"):     # las dependencias pueden estar ahí
+                hay(x)
             extras = ",".join(_extras(texto, "project.optional-dependencies"))
             grupos = "".join(" --group " + x for x in _extras(texto, "dependency-groups"))
             aca += [armar, pip + "-U pip", "{ %s-e '.%s'%s pytest || { echo 'Si se instala de otra forma: preparar "
@@ -480,13 +511,12 @@ def _con_npx(cual, version, congelado):
 # comando se guardan, porque la copia siguiente los borra: después solo se reponen.
 PASO = r"""lista() { find . \( %s \) ! \( %s \) -prune -o ${1:--print0} 2>/dev/null | LC_ALL=C sort -z; }
 paso() {
-  local m="../listo-$1" v antes f hizo
-  f=$(lista '-type f -printf %%p-%%s-%%T@\0' | sha256sum)
+  local m="../listo-$1" v antes hizo
   v=$({ python3 -V; node -v; } 2>/dev/null); antes=$(cat "$m" 2>/dev/null)
-  if [ "$antes" = "$2 $v" ]; then
-    # lo que generó, como un dist, puede salir de un archivo que cambió
-    hizo=$(tar -tf "$m.tar" | grep -v '\.egg-info/' | grep -m1 '[^/]$')
-    if [ -z "$hizo" ] || [ "$f" = "$(cat "$m.fuente" 2>/dev/null)" ]; then
+  if [ "$antes" = "$2 $v" ] && hizo=$(tar -tf "$m.tar" 2>/dev/null); then       # un corte puede dejar el .tar a medias
+    # lo que generó, como un dist, puede salir de un archivo que cambió. No lo que anota el que instala
+    hizo=$(echo "$hizo" | grep -Ev '\.egg-info/|/\.(pdm-build|yarn)/|/\.pnp\.' | grep -m1 '[^/]$')
+    if [ -z "$hizo" ] || [ "$foto" = "$(cat "$m.fuente" 2>/dev/null)" ]; then
       tar --skip-old-files -xf "$m.tar" && return
     else
       echo "Instalo de nuevo: la instalación había generado $hizo, y el proyecto cambió."; avisado=si
@@ -495,20 +525,24 @@ paso() {
   [ "${antes#* }" = "$v" ] || antes=
   rm -f "$m"; [ "$avisado" ] || echo "Instalando dependencias..."; avisado=si
   lista > "$m.antes"
-  echo "$f" > "$m.fuente"
+  echo "$foto" > "$m.fuente"
   ( eval "$3" ) || return
   lista | LC_ALL=C comm -z13 "$m.antes" - | tar --null --no-recursion --ignore-failed-read -T - -cf "$m.tar" &&
     echo "$2 $v" > "$m" || rm -f "$m" "$m.tar"
 }
+# antes del primer paso: lo que genera uno no es un cambio del proyecto para el que sigue
+foto=$(lista '! -type d -printf %%p-%%s-%%T@-%%l\0' | sha256sum)
 """
+
+
+def _en_find(reglas):
+    return " -o ".join("-path ." + shlex.quote(x) if x[0] == "/" else "-path " + shlex.quote("*/" + x)
+                       if "/" in x else "-name " + shlex.quote(x) for x in (r.rstrip("/") for r in reglas) if x)
 
 
 def comando_preparar(proy, pasos):
     """Cada paso se hace una sola vez por copia, y de nuevo si cambian sus archivos, Python o Node."""
-    def en_find(reglas):
-        return " -o ".join("-path ." + shlex.quote(x) if x[0] == "/" else "-path " + shlex.quote("*/" + x)
-                           if "/" in x else "-name " + shlex.quote(x) for x in (r.rstrip("/") for r in reglas) if x)
-    dentro, fuera = map(en_find, _reglas(proy))
+    dentro, fuera = map(_en_find, _reglas(proy))
     return PASO % (fuera, dentro) + " && ".join("paso %s %s %s" % (
         _huella(os.fsencode(rel))[:8], huella, shlex.quote(comando)) for rel, comando, huella in pasos)
 

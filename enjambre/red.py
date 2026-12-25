@@ -73,8 +73,8 @@ def revisada(m):
             **{k: n(m[k]) for k in ("cpus", "uso", "carga", "memoria", "disponible", "disco_libre")},
             "gpus": [{"nombre": str(g["nombre"]), **{k: n(g[k]) for k in ("memoria", "libre", "uso")}} for g in m["gpus"]],
             "placa_muda": bool(m["placa_muda"]),
-            "activos": [{"uid": str(a["uid"]), "gpu": bool(a["gpu"]), **{k: n(a[k]) for k in ("cpus", "memoria", "usada")}}
-                        for a in m["activos"]]}
+            "activos": [{"uid": str(a["uid"]), **{k: bool(a.get(k)) for k in ("gpu", "sin_fin")},
+                         **{k: n(a[k]) for k in ("cpus", "memoria", "usada")}} for a in m["activos"]]}
 
 
 def medir(pc, espera=6):
@@ -91,11 +91,12 @@ def medir(pc, espera=6):
 
 
 def _medir(pc, espera):
+    limite = 3 + 2 * espera     # la de ssh no cuenta lo que se traba después de entrar: su bash, su disco
     try:
         r = subprocess.run(_agente(pc, "medir", espera), input=_sobre(), stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, timeout=15)
+                           stderr=subprocess.PIPE, timeout=limite)
     except subprocess.TimeoutExpired:
-        raise Perdida("no contestó en 15 s")
+        raise Perdida("no contestó en %d s" % limite)
     for linea in reversed(r.stdout.decode("utf-8", "replace").splitlines()):
         if linea.startswith("{"):
             try:
@@ -126,6 +127,8 @@ def medidas(pcs, fresca=FRESCA):
 
 def _me_toca(con, f, fresca):
     """¿Hay que medir esa PC? Entre varios enjambres la mide uno, y los demás siguen con la de recién."""
+    if f["hora"] > time.time() + 1:         # corrigieron la hora: si no, valdría hasta que llegue esa
+        return True
     pasada = time.time() - max(f["hora"] + fresca, f["caida_hasta"])
     if pasada <= 0 or pasada > PASADA or not fresca:
         return pasada > 0

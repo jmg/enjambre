@@ -103,7 +103,7 @@ def huella(semilla, ruta):
 
 # pytest junta los tests como siempre (testpaths, python_files, doctests) y cada parte deja los suyos. De quién es
 # un archivo sale solo de su ruta: si una PC junta menos que otra, igual no queda ninguno sin correr.
-PYTEST = """import atexit, bisect, functools, hashlib, os, re
+PYTEST = """import atexit, bisect, functools, hashlib, os, re, sys
 import pytest
 
 %s
@@ -115,9 +115,14 @@ def mio(ruta):
     ruta = re.split("(?:site|dist)-packages/", os.path.relpath(ruta, aca))[-1]
     return bisect.bisect_left(cortes, huella(semilla, ruta)) == parte
 
+def pide(ruta):        # depends(request, [...], scope="session"), adentro de un test
+    with open(ruta, "rb") as f:
+        return re.search(rb'''depends[(][^()]*["'](session|package)["']''', f.read())
+
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config, items):
-    if any(m.kwargs.get("scope") in ("session", "package") for x in items for m in x.iter_markers("dependency")):
+    if any(m.kwargs.get("scope") in ("session", "package") for x in items for m in x.iter_markers("dependency")) or (
+            "pytest_dependency" in sys.modules and any(pide(x) for x in {str(getattr(x, "path", None) or x.fspath) for x in items} if os.path.isfile(x))):
         raise pytest.UsageError("hay tests que dependen de los de otro archivo (dependency, scope). Usa --partes 1")
     mios, ajenos = [], []
     for x in items:
@@ -185,18 +190,21 @@ def detectar_tests(carpeta):
         except ValueError as e:
             raise Error("package.json no se puede leer: %s" % e)
         guiones = datos.get("scripts") or {}
-        s, previo = guiones.get("test", "").strip(), "npm run pretest && " if guiones.get("pretest") else ""
+        # El echo es para sin_tests(): lo que diga el pretest no es de estos tests.
+        s, previo = guiones.get("test", "").strip(), "npm run pretest && echo '[enjambre] corriendo los tests' && " if guiones.get("pretest") else ""
         if s and "no test specified" not in s:
             n = _archivos(carpeta, js)
             simple = not re.search(r"&&|\|\||[;|><`]|\$\(", s) and not guiones.get("posttest")
-            if simple and re.search(r"(^|\s)vitest(\s|$)", s):
+            v = re.search(r"(^|\s)vitest(\s.*|$)", s)
+            if simple and v:
                 # Repetida, vitest no la acepta; y con --watch no termina.
-                s = re.sub(r"\s(--passWithNoTests|--watch|-w)(?=\s|$)", "", s)
-                if not re.search(r"vitest\s+(run|related)", s):
-                    s = re.sub(r"(^|\s)vitest(\s+watch)?(?=\s|$)", r"\1vitest run", s, count=1)
+                resto = re.sub(r"\s(--passWithNoTests|--watch|-w)([= ](true|false))?(?=\s|$)", "", v.group(2))
+                if not re.search(r"\s(run|related)(\s|$)", resto):       # puede ir después de las opciones
+                    resto = " run" + re.sub(r"^\s+(watch|dev)(?=\s|$)", "", resto)
+                s = s[:v.start(2)] + resto
                 return "vitest", previo + s + " --passWithNoTests --shard={parte}/{partes}", previo + s, n
             if simple and re.search(r"(^|\s)jest(\s|$)", s):
-                s = re.sub(r"\s--watch(All)?(?=\s|$)", "", s)
+                s = re.sub(r"\s--watch(All)?([= ](true|false))?(?=\s|$)", "", s)
                 v = re.match(r"\D*(\d+)", str({**datos.get("dependencies", {}), **datos.get("devDependencies", {})}.get("jest")))
                 if v and int(v.group(1)) < 28:      # no conoce --shard, no avisa, y cada parte los corre todos
                     return "jest", None, previo + s, n
@@ -221,12 +229,19 @@ def detectar_tests(carpeta):
     raise Error("No encontré cómo se corren los tests de %s. Usá: enjambre correr \"tu comando\"." % carpeta)
 
 
+# Repetir solo los que fallaron: {con qué: (el filtro que sí anda, las opciones que no)}
+DE_ANTES = {"pytest": ("-k", "--lf", "--last-failed", "--sw", "--stepwise"), "jest": ("-t", "-f", "--onlyFailures"),
+            "playwright": ("-g", "--last-failed")}
+
+
 def partes_de_tests(carpeta, partes, extra, util, avisar=lambda texto: None):
     """(nombre, [comandos]). Un solo comando si no conviene o no se puede partir."""
     nombre, molde, entero, archivos = detectar_tests(carpeta)
-    if nombre == "pytest" and {"--lf", "--last-failed", "--sw", "--stepwise"} & set(extra):
-        raise Error("Con pytest repartido no va %s: lo que falló antes queda anotado en la PC donde corrió cada uno. "
-                    "Usá -k, o nombrá los archivos." % " ".join(x for x in extra if x in ("--lf", "--last-failed", "--sw", "--stepwise")))
+    filtro, *malas = DE_ANTES.get(nombre, ("",))
+    malas = [x for x in extra if x in malas]
+    if malas:
+        raise Error("Con %s repartido no va %s: lo que falló antes queda anotado en la PC donde corrió cada uno. "
+                    "Usá %s, o nombrá los archivos." % (nombre, " ".join(malas), filtro))
     extra = "".join(" " + shlex.quote(x) for x in extra)
     partes = min(partes or (util * 2 if util > 1 else 1), max(1, len(archivos)))
     if molde is None or partes < 2:
@@ -348,7 +363,7 @@ def sin_tests(nombre, registro):
     with open(registro, "rb") as f:
         f.seek(max(0, os.fstat(f.fileno()).st_size - (1 << 16)))
         texto = re.split(r"^\[enjambre\] corriendo .*", f.read().decode("utf-8", "replace"), flags=re.M)[-1]  # sin la instalación
-    texto = re.sub(r"\x1b\[[\d;]*m|^\[enjambre\] .*", "", texto, flags=re.M)
+    texto = re.sub(r"\x1b\[[\d;]*m|^\[enjambre\] .*|^.*\binject(ed|ing) env \(.*", "", texto, flags=re.M)
     if nombre == "playwright":          # no dice nada
         return not texto.strip()
     return nombre not in ("npm test", "cargo test") and bool(

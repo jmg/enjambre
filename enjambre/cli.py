@@ -93,14 +93,15 @@ def recursos(a, proy):
                 prioridad=a.prioridad), opciones
 
 
-def comando_de(partes):
+def comando_de(partes, que="correr"):
     if partes and partes[0] == "--":
         partes = partes[1:]
     else:           # sin comillas, o de una palabra, lo que sigue es del comando. Estas no se pueden perder callado
         for x in partes[1:]:
             if x in ("--datos", "--datos-escribir", "--una-vez"):
-                raise Error("Con %s, poné el comando entre comillas: enjambre correr %s %s\nSi es una opción del comando, "
-                            "poné -- adelante: -- %s" % (x, shlex.quote(" ".join(p for p in partes if p != x)), x, shlex.join(partes)))
+                juntas = " ".join(shlex.quote(p) if re.search(r"\s", p) else p for p in partes if p != x)
+                raise Error("%s va antes del comando: enjambre %s %s %s\nSi es una opción del comando, poné -- adelante: -- %s"
+                            % (x, que, x, shlex.quote(juntas), shlex.join(partes)))
     if not "".join(partes).strip():
         raise Error("Falta el comando.")
     return partes[0] if len(partes) == 1 else shlex.join(partes)
@@ -120,9 +121,13 @@ def al_cortar(evento):
         signal.signal(s, manejar)
 
 
-def avisar_claves(proy):
-    faltan = copia.claves_sin_copiar(proy)
-    if faltan and any(not p.local for p in config.pcs()):
+def va_a_otra(a):
+    return any(not p.local and a.en in (None, p.nombre) for p in config.pcs())
+
+
+def avisar_claves(a, proy):
+    faltan = va_a_otra(a) and copia.claves_sin_copiar(proy)
+    if faltan:
         avisar("no copio %s (claves). Si hace falta: incluir = .env en %s"
                % (", ".join(faltan[:4]) + (" y %d más" % (len(faltan) - 4) if faltan[4:] else ""), config.ARCHIVO_PROYECTO))
 
@@ -205,7 +210,7 @@ def c_correr(a):
         op["traer"] = []                # el de .enjambre.ini
     if a.sin_copiar and (op["traer"] or a.vivo):
         raise Error("Con --sin-copiar no hay proyecto allá: sacá --traer y --vivo.")
-    comando = comando_de(a.comando)
+    comando = comando_de(a.comando, a.que)
     puertos_libres(op["puertos"])
     if a.que == "encolar":
         id_ = base.crear(comando, proy, opciones=op, con_dueno=False, **rec)
@@ -215,7 +220,7 @@ def c_correr(a):
         print("Encolada: %d. Para verla: enjambre ver %d -f" % (id_, id_))
         return 0
     if not a.sin_copiar:
-        avisar_claves(proy)
+        avisar_claves(a, proy)
     e = Ejecutor(base.crear(comando, proy, opciones=op, **rec), proy, avisar=avisar)
     e.mostrar = hasta_que_cierren(e.cancelar)
     al_cortar(e.cancelar)
@@ -236,7 +241,7 @@ def c_manejar(a):
 def _grupo(a, proy, partes, rec, op, **kw):
     evento = threading.Event()
     al_cortar(evento)
-    avisar_claves(proy)
+    avisar_claves(a, proy)
     return partir.correr_grupo(proy, partes, op, cancelar=evento, todo=a.todo, frenar=a.frenar,
                                decir=partir.salida_segura, **rec, **kw)
 
@@ -255,10 +260,11 @@ def c_tests(a):
     n = len(comandos)
     if nombre == "pytest" and n > 1:
         op["inicio"] = partir.CON_PYTEST
-    if nombre == "pytest":
+    if nombre == "pytest" and va_a_otra(a) and not a.sin_preparar:
         con = [rel for rel, comando, _ in copia.preparacion(proy) if "/bin/pip install" in comando or rel == "preparar"]
         if con and not {".", "preparar", proy.subcarpeta} & set(con):
-            avisar("las dependencias de Python están en %s. Si falta pytest, corré enjambre tests desde ahí" % ", ".join(con))
+            avisar("en las otras PCs instalo solo las dependencias de Python de %s. Si falta pytest, corré enjambre tests desde ahí, "
+                   "o poné cómo se instala en «preparar», en %s" % (", ".join(con), config.ARCHIVO_PROYECTO))
     print("Tests con %s: %s" % (nombre, "%d partes" % n if n > 1 else "una sola parte"), flush=True)
     return _grupo(a, proy, [("%d/%d" % (i, n), c) for i, c in enumerate(comandos, 1)], rec, op,
                   separar=time.strftime("%Y%m%d-%H%M%S"), tests=nombre)
@@ -516,6 +522,8 @@ def probar(pc):
                   "  Fijate que esté prendida, en la misma red y con SSH. Si no lo tiene: sudo apt install openssh-server")
             print("  Cuando entre: enjambre pc probar %s" % pc.nombre)
         return 1
+    with base.abrir(True) as con:       # si estaba anotada como caída, ya no
+        con.execute("DELETE FROM medidas WHERE pc=? AND error NOTNULL", (pc.nombre,))
     for otra in config.pcs(todas=True):
         if otra.nombre != pc.nombre:
             try:
