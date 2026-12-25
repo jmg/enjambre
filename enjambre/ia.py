@@ -303,7 +303,7 @@ class Servidor(Ejecutor):
         (aca, alla), = puertos
         p = subprocess.Popen(
             red.ssh(pc, tunel=True) + ["-o", "ExitOnForwardFailure=no", "-o", "StreamLocalBindUnlink=yes",
-                                       "-o", "LogLevel=INFO", "-L", "%s:%s" % (aca, alla), pc.ssh, "exec cat >/dev/null"],
+                                       "-L", "%s:%s" % (aca, alla), pc.ssh, "exec cat >/dev/null"],
             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True)
         threading.Thread(target=self._oir, args=(p.stderr,), daemon=True).start()
         return p

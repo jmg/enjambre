@@ -46,10 +46,11 @@ class SinLugar(Perdida):
 def ssh(pc, tunel=False, espera=6):
     """Sin nada de ~/.ssh/config que rompa esto: terminal, comandos o puertos propios, ni la
     conexión compartida (ControlMaster), que tras un corte deja colgadas a las nuevas. Tampoco avisos
-    (Banner, cifrado viejo): al copiar parecerían errores de rsync."""
+    (Banner, cifrado viejo): al copiar parecerían errores de rsync. En un túnel sí: con INFO dice por
+    qué no deja pasar una conexión."""
     return ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=%d" % espera, "-o", "ServerAliveInterval=5",
             "-o", "ServerAliveCountMax=3", "-o", "ConnectionAttempts=1", "-o", "ControlMaster=no",
-            "-o", "ControlPath=none", "-o", "RemoteCommand=none", "-o", "LogLevel=ERROR",
+            "-o", "ControlPath=none", "-o", "RemoteCommand=none", "-o", "LogLevel=%s" % ("INFO" if tunel else "ERROR"),
             *([] if tunel else ["-o", "ClearAllForwardings=yes"]), *pc.opciones]
 
 

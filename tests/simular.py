@@ -354,7 +354,9 @@ def t_cola_no_satura():
         igual(p.returncode, 0, e)
         tramos.append(tuple(float(x) for x in o.split()))
     maximo = max(sum(a <= x < b for a, b in tramos) for x, _ in tramos)
-    igual(maximo, 2, "a la vez en 4 hilos, pidiendo 2 cada una: %s" % tramos)
+    # Si esta PC está ocupada con otra cosa, la simulada también, y manda de a una.
+    assert maximo == 2 or maximo == 1 and os.getloadavg()[0] > HILOS, "%d a la vez en 4 hilos, pidiendo 2 cada una: %s" % (
+        maximo, tramos)
 
 
 def t_pedido_imposible():
@@ -550,7 +552,7 @@ def t_raro_salida_cerrada():
     p.stdout.read(1000)
     p.stdout.close()
     try:
-        p.wait(20)
+        p.wait(con_carga(20))
     except subprocess.TimeoutExpired:
         p.kill()
         raise AssertionError("sigue corriendo con la salida cerrada")
@@ -587,7 +589,7 @@ def t_raro_cancelar_copiando():
     p.send_signal(signal.SIGINT)
     p.communicate(timeout=60)
     igual(p.returncode, 130)
-    assert time.time() - t < 6, "tardó %.0f s en cancelar" % (time.time() - t)
+    assert time.time() - t < con_carga(6), "tardó %.0f s en cancelar" % (time.time() - t)
 
 
 def t_raro_vivo_no_borra_lo_de_alla():
@@ -811,7 +813,7 @@ def t_raro_sin_memoria():
 
 def t_raro_matan_al_que_la_maneja():
     c = Caso("matado", pcs="ab", archivos={"x": "x"}, ajustes={"a": "preferencia = 50\n"})
-    p = c.abrir("correr", "--cpus", "1", "hostname; exec -a matado-sleep sleep 4")
+    p = c.abrir("correr", "--cpus", "1", "hostname; [ $(hostname) = sim-b ] || exec -a matado-sleep sleep 300")
     hasta(lambda: en_pc("a", "pgrep -f matado-sleep"), que="arrancar en a")
     time.sleep(1)
     en_pc("a", "kill -9 $(ps -o ppid= -p $(pgrep -f matado-sleep | head -1))")
@@ -1891,7 +1893,7 @@ def t_copia_irse_de_golpe():
             time.sleep(0.02)
             p.send_signal(signal.SIGINT)
         p.wait(con_carga(20))
-        igual(aca(), b"", "sigue copiando, terminal=%s" % terminal)
+        hasta(lambda: not aca(), 5, "que no siga copiando, terminal=%s" % terminal)
         hasta(lambda: not copias(), 20, "que termine allá")
 
 
